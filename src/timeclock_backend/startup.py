@@ -15,6 +15,7 @@ from aeth_ext.monitoring import run_heartbeat_async
 from timeclock_backend.bootstrap import bootstrap
 from timeclock_backend.databases import DATABASES
 from timeclock_backend.jobs.auto_clock_out import AutoClockOutJob, listen_for_settings
+from timeclock_backend.jobs.overtime_emails import OvertimeEmailsJob, listen_for_changes
 from timeclock_backend.jobs.payroll_report import PayrollReportJob
 from timeclock_backend.jobs.report_schedules import listen_for_report_schedules
 from timeclock_backend.jobs.report_sends import listen_for_report_sends
@@ -79,6 +80,7 @@ async def main() -> None:
   reports = [e for e in DYNAMIC if isinstance(e.job, PayrollReportJob)]
   listeners = [
     *(create_task(listen_for_settings(e.job), name=f"listen:{e.job.db.name}") for e in DYNAMIC if isinstance(e.job, AutoClockOutJob)),
+    *(create_task(listen_for_changes(e.job), name="overtime-emails") for e in DYNAMIC if isinstance(e.job, OvertimeEmailsJob)),
     create_task(listen_for_report_schedules(runner, reports, production), name="report-schedules"),
     *(create_task(listen_for_report_sends(db), name=f"report-sends:{db.name}") for db in DATABASES),
   ]

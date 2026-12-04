@@ -3,7 +3,9 @@
 # ruff: noqa: PLR2004
 
 # Standard library imports
+import asyncio
 import smtplib
+from contextlib import suppress
 from datetime import date, datetime, time, timedelta
 from itertools import count
 from typing import TYPE_CHECKING, Any
@@ -12,15 +14,17 @@ from zoneinfo import ZoneInfo
 
 # Third party imports
 import pytest
+from timeclock_schema.wire import NOTIFY_CHANNEL, Notification
 
 # First party imports
 from timeclock_backend.bootstrap import bootstrap
 from timeclock_backend.databases import Database, connect
 from timeclock_backend.jobs import overtime_emails
-from timeclock_backend.jobs.overtime_emails import SEND_RETRY, OvertimeEmailsJob
+from timeclock_backend.jobs.overtime_emails import SEND_RETRY, OvertimeEmailsJob, listen_for_changes
 
 if TYPE_CHECKING:
   # Standard library imports
+  from collections.abc import Callable
   from email.message import EmailMessage
 
 NY = ZoneInfo("America/New_York")
@@ -379,3 +383,68 @@ async def test_only_this_weeks_emails_count(migrated: Database) -> None:
   await job(migrated, outbox).check()
   assert [r["kind"] for r in await email_rows(migrated)] == ["reached", "warning"]
   assert len(outbox.sent) == 1
+
+
+async def wait_for(condition: Callable[[], bool], seconds: float = 2) -> None:
+  async with asyncio.timeout(seconds):
+    while not condition():  # noqa: ASYNC110 - polling a plain list
+      await asyncio.sleep(0.02)
+
+
+@pytest.fixture
+def checks(monkeypatch: pytest.MonkeyPatch) -> list[None]:
+  """Shorten the change delay to 0.2 s; one entry per `check` the listener runs."""
+  monkeypatch.setattr(overtime_emails, "CHANGE_DELAY", 0.2)
+  return []
+
+
+async def listening(db: Database, checks: list[None]) -> tuple[asyncio.Task[None], OvertimeEmailsJob]:
+  """A listener on `db`, up once its connect check has run."""
+  listened = job(db, Outbox())
+  real = listened.check
+
+  async def counted() -> datetime | None:
+    checks.append(None)
+    return await real()
+
+  listened.check = counted
+  task = asyncio.create_task(listen_for_changes(listened))
+  await wait_for(lambda: len(checks) == 1)
+  await asyncio.sleep(0.3)  # LISTEN is issued before the connect check; let the loop reach its wait
+  return task, listened
+
+
+async def test_a_punch_triggers_one_check_after_the_delay(migrated: Database, checks: list[None]) -> None:
+  ann = await add_employee(migrated, "Ann")
+  task, _ = await listening(migrated, checks)
+  try:
+    async with await connect(migrated.name) as conn:
+      for minute in range(3):
+        await conn.execute(
+          "INSERT INTO punches (id, employee_id, kind, at, instance_id) VALUES (%s, %s, 'clock_in', %s, 'test')",
+          (uuid4(), ann, NOW - timedelta(hours=10, minutes=minute)),
+        )
+    await wait_for(lambda: len(checks) == 2)
+    await asyncio.sleep(0.6)
+    assert len(checks) == 2
+  finally:
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+      await task
+
+
+async def test_unwatched_tables_trigger_nothing(migrated: Database, checks: list[None]) -> None:
+  task, _ = await listening(migrated, checks)
+  try:
+    async with await connect(migrated.name) as conn:
+      await conn.execute(
+        "SELECT pg_notify(%s, %s)", (NOTIFY_CHANNEL, Notification(table="rules", op="INSERT", id="1").model_dump_json())
+      )
+      await conn.execute("SELECT pg_notify(%s, 'x')", (NOTIFY_CHANNEL,))
+    await asyncio.sleep(0.8)
+    assert len(checks) == 1
+    assert not task.done()
+  finally:
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+      await task

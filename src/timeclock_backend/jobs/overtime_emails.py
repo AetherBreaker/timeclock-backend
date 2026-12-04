@@ -18,9 +18,12 @@ from typing import TYPE_CHECKING, Final, override
 import psycopg
 from aeth_ext.errors.err_handling import alert
 from aeth_ext.utils import batch_send_emails, prepare_email_message
+from psycopg import sql
+from pydantic import ValidationError
 from timeclock_schema.enums import OvertimeEmailKind
 from timeclock_schema.models import OvertimeEmail, Punch, PunchCorrection, Settings
 from timeclock_schema.shifts import EmployeeState, apply_corrections, build_timeline, total_hours, week_bounds
+from timeclock_schema.wire import NOTIFY_CHANNEL, Notification
 
 # First party imports
 from timeclock_backend.databases import Database, connect
@@ -44,6 +47,11 @@ RETRY_DELAY: Final = timedelta(minutes=5)
 # SMTP codes from here are permanent failures.
 PERMANENT_FAILURE: Final = 500
 _CHECK_LOCK: Final = asyncio.Lock()
+# The tables whose changes can move a total, a recipient or a line (public tables arrive bare, others schema-qualified).
+WATCHED: Final = frozenset({"punches", "punch_corrections", "employees", "groups", "config.settings"})
+# A change waits this long before its check, so a burst (one transaction, one edit session's rows) costs one check.
+CHANGE_DELAY: Final = 5.0
+_MAX_BACKOFF: Final = 60.0
 
 _WARNING = OvertimeEmailKind.WARNING
 _REACHED = OvertimeEmailKind.REACHED
@@ -405,3 +413,36 @@ class OvertimeEmailsJob(JobBase):
     if runner.stopping or runner.next_run(self.name) != scheduled_for:
       return
     runner.replace(self.name, Entry(self.name, At(self.now() + RETRY_DELAY), self))
+
+
+async def listen_for_changes(job: OvertimeEmailsJob) -> None:
+  """Check whenever a watched table changes, `CHANGE_DELAY` after the first of a burst; runs until cancelled.
+
+  Every (re)connect checks too, since notifications sent while disconnected were missed.
+  """
+  db = job.db
+  backoff = 1.0
+  while True:
+    try:
+      async with await connect(db.name, autocommit=True) as conn:
+        await conn.execute(sql.SQL("LISTEN {}").format(sql.Identifier(NOTIFY_CHANNEL)))
+        await job.main(datetime.now(UTC))
+        backoff = 1.0
+        while True:
+          watched = False
+          # One `notifies()` at a time: each holds the connection's lock while iterating.
+          async for n in conn.notifies(stop_after=1):
+            try:
+              watched = Notification.model_validate_json(n.payload).table in WATCHED
+            except ValidationError:
+              # NOTIFY needs no privilege, so any login can send a malformed payload; it mustn't restart the process.
+              LOGGER.warning("ignored a malformed %s notification in %s: %.200r", NOTIFY_CHANNEL, db.name, n.payload)
+          if watched:
+            await asyncio.sleep(CHANGE_DELAY)
+            async for _ in conn.notifies(timeout=0):  # the burst: this check covers all of it
+              pass
+            await job.main(datetime.now(UTC))
+    except psycopg.Error, OSError:
+      LOGGER.warning("overtime emails listener for %s lost its connection; retrying in %.0f s", db.name, backoff, exc_info=True)
+      await asyncio.sleep(backoff)
+      backoff = min(backoff * 2, _MAX_BACKOFF)
