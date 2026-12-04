@@ -33,9 +33,23 @@ if TYPE_CHECKING:
   from .rules import Record
 
 # The fields the Employees menu edits, in the editor's order (spec §9); the username isn't one.
-EDITABLE: Final = ("first_name", "middle_name", "last_name", "phone", "email", "group_id", "role", "fingerprint_exempt", "active")
+EDITABLE: Final = (
+  "first_name",
+  "middle_name",
+  "last_name",
+  "phone",
+  "email",
+  "group_id",
+  "role",
+  "fingerprint_exempt",
+  "overtime_emails_to_employee",
+  "overtime_emails_to_managers",
+  "active",
+)
 # What an editor can't change on their own record (spec §9); 0016's trigger refuses them too.
-LOCKED_FOR_SELF: Final = frozenset({"group_id", "role", "fingerprint_exempt", "active"})
+LOCKED_FOR_SELF: Final = frozenset(
+  {"group_id", "role", "fingerprint_exempt", "overtime_emails_to_employee", "overtime_emails_to_managers", "active"}
+)
 type FieldValue = str | int | bool | None
 
 # The advisory lock's first key, so the page's per-employee locks can't meet another lock's numbers.

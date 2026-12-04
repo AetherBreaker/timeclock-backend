@@ -338,6 +338,8 @@ FIELD_LABEL: Final[Mapping[str, str]] = MappingProxyType(
     "group_id": "Group",
     "role": "Role",
     "fingerprint_exempt": "Fingerprint exemption",
+    "overtime_emails_to_employee": "Overtime emails to them",
+    "overtime_emails_to_managers": "Overtime emails to managers",
     "active": "Status",
   }
 )
@@ -348,7 +350,7 @@ def field_value(field: str, value: FieldValue, groups: Mapping[int, str]) -> str
   if value is None or value == "":
     return "empty"
   match field:
-    case "fingerprint_exempt":
+    case "fingerprint_exempt" | "overtime_emails_to_employee" | "overtime_emails_to_managers":
       return "on" if value in {True, "true"} else "off"
     case "active":
       return "Active" if value in {True, "true"} else "Switched off"

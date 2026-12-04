@@ -222,6 +222,7 @@ async def draw_employee_editor(  # noqa: C901, PLR0915 - one page: its state, it
         widgets[field].set_value(_shown(field, row[field]))  # equal to the base now, so it drafts nothing
     title.refresh()
     fingerprints.refresh()
+    widgets["no_email"].set_visibility(not base["email"])
     past.refresh()
     return True
 
@@ -590,6 +591,26 @@ async def draw_employee_editor(  # noqa: C901, PLR0915 - one page: its state, it
             )
             locked("fingerprint_exempt", exempt)
           notes("fingerprint_exempt")
+        with ui.element("div").classes("card"):
+          ui.label("Overtime emails").classes("h4")
+          with ui.row().classes("lockrow"):
+            to_them = ui.switch(
+              "Email them overtime hours alerts",
+              value=bool(base["overtime_emails_to_employee"]),
+              on_change=lambda e: changed("overtime_emails_to_employee", e.value),
+            )
+            locked("overtime_emails_to_employee", to_them)
+          notes("overtime_emails_to_employee")
+          widgets["no_email"] = ui.label("No email on file, so nothing is sent to them.").classes("small muted")
+          widgets["no_email"].set_visibility(not base["email"])  # the saved email, not the draft; `take` keeps it current
+          with ui.row().classes("lockrow"):
+            to_managers = ui.switch(
+              "Email copies to their group's managers",
+              value=bool(base["overtime_emails_to_managers"]),
+              on_change=lambda e: changed("overtime_emails_to_managers", e.value),
+            )
+            locked("overtime_emails_to_managers", to_managers)
+          notes("overtime_emails_to_managers")
         with ui.element("div").classes("card"):
           ui.label("Status").classes("h4")
           with ui.row().classes("lockrow"):

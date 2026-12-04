@@ -130,13 +130,45 @@ async def test_your_own_record_locks_work_fields(db_page: DbPage) -> None:
   ann = db_page.db.employees[0]  # the signed-in account's
   await db_page.user.open(f"/employee?id={ann}")
   await db_page.user.should_see(text.OWN_RECORD)
-  locked = {f: _widget(db_page, f"field-{f}").enabled for f in ("group_id", "role", "fingerprint_exempt", "active")}
+  fields = ("group_id", "role", "fingerprint_exempt", "overtime_emails_to_employee", "overtime_emails_to_managers", "active")
+  locked = {f: _widget(db_page, f"field-{f}").enabled for f in fields}
   assert locked == dict.fromkeys(locked, False)
   db_page.user.find(marker="field-first_name").clear().type("Annie")
   await db_page.user.should_see("First name: Ann to Annie")  # the redraw that turns Save on runs in the background
   db_page.user.find(marker="save").click()
   await db_page.user.should_see("Saved: Annie Lee.")
   assert _row(db_page, ann, "first_name") == ("Annie",)
+
+
+async def test_overtime_switches_save_and_log(db_page: DbPage) -> None:
+  bob = db_page.db.employees[1]
+  await db_page.user.open(f"/employee?id={bob}")
+  assert _widget(db_page, "field-overtime_emails_to_employee").value is True
+  _set(db_page, "field-overtime_emails_to_employee", value=False)
+  _set(db_page, "field-overtime_emails_to_managers", value=False)
+  await db_page.user.should_see("Overtime emails to them: on to off")
+  await db_page.user.should_see("Overtime emails to managers: on to off")
+  db_page.user.find(marker="save").click()
+  await db_page.user.should_see("Saved: Bob Lee.")
+  assert _row(db_page, bob, "overtime_emails_to_employee", "overtime_emails_to_managers") == (False, False)
+  await db_page.user.open(f"/employee?id={bob}")
+  await db_page.user.should_see(marker="history-line", content="Overtime emails to them: on to off")
+
+
+async def test_your_own_overtime_switches_are_locked(db_page: DbPage) -> None:
+  await db_page.user.open(f"/employee?id={db_page.db.employees[0]}")
+  for field in ("overtime_emails_to_employee", "overtime_emails_to_managers"):
+    assert not _widget(db_page, f"field-{field}").enabled
+
+
+async def test_no_email_on_file_says_nothing_is_sent(db_page: DbPage) -> None:
+  ann, bob = db_page.db.employees
+  with db_page.db.admin() as conn:
+    conn.execute("UPDATE employees SET email = 'ann@example.com' WHERE id = %s", (ann,))
+  await db_page.user.open(f"/employee?id={bob}")
+  await db_page.user.should_see("No email on file, so nothing is sent to them.")
+  await db_page.user.open(f"/employee?id={ann}")
+  await db_page.user.should_not_see("No email on file, so nothing is sent to them.")
 
 
 async def test_switching_active_off_explains_it(db_page: DbPage) -> None:
