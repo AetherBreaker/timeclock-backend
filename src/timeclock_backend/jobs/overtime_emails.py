@@ -131,7 +131,7 @@ def render(due: Due, *, name: str, total: timedelta, lines: Lines, week_start: d
     return (
       f"[Overtime Hours Warning] {name} will reach {reached_text} this week at about {reach_at}",
       (
-        f"{name} has {total_text} of paid time this week ({week}), as of {at}.\n"
+        f"{name} has {total_text} of paid time this week ({week}), as of {at}. "
         f"If they keep working, they'll reach {reached_text} at about {reach_at}."
       ),
     )

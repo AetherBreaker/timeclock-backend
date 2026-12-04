@@ -116,7 +116,7 @@ def test_render_matches_the_spec_wording() -> None:
   subject, body = render(Due(WARNING, W_LINE, None, None), name="Ann Smith", total=W_LINE, lines=L, week_start=week, now_local=at)
   assert subject == "[Overtime Hours Warning] Ann Smith will reach 40 hours this week at about 2:44 PM"
   assert body == (
-    f"Ann Smith has 39 hours 30 minutes of paid time this week ({weekspan}), as of 2:14 PM.\n"
+    f"Ann Smith has 39 hours 30 minutes of paid time this week ({weekspan}), as of 2:14 PM. "
     "If they keep working, they'll reach 40 hours at about 2:44 PM."
   )
 
