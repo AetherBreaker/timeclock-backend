@@ -1,26 +1,52 @@
-"""Overtime hours emails: when one is due (warning, reached, reset) and what it says.
+"""Overtime hours emails (production only): when one is due (warning, reached, reset), what it says, and sending it.
 
-Pure decision and wording; the week's totals, sending and scheduling live elsewhere. Spec §4 gives the rules, §5 the text.
+The decision and wording are pure functions; `OvertimeEmailsJob.check` reads the week's totals, records each email with a
+copy row per address, sends the unsent copies and says when the next check is due. Spec §4 gives the rules, §5 the text.
 """
 
 # Standard library imports
+import asyncio
+import logging
+import smtplib
+from collections import defaultdict
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
-from typing import TYPE_CHECKING
+from datetime import UTC, date, datetime, timedelta
+from email.headerregistry import Address
+from typing import TYPE_CHECKING, Final, override
 
 # Third party imports
+import psycopg
+from aeth_ext.errors.err_handling import alert
+from aeth_ext.utils import batch_send_emails, prepare_email_message
 from timeclock_schema.enums import OvertimeEmailKind
+from timeclock_schema.models import OvertimeEmail, Punch, PunchCorrection, Settings
+from timeclock_schema.shifts import EmployeeState, apply_corrections, build_timeline, total_hours, week_bounds
+
+# First party imports
+from timeclock_backend.databases import Database, connect
+from timeclock_backend.scheduling import At, Entry, JobBase
+from timeclock_backend.settings import SETTINGS
 
 if TYPE_CHECKING:
   # Standard library imports
-  from collections.abc import Sequence
+  from collections.abc import Callable, Sequence
+  from email.message import EmailMessage
 
-  # Third party imports
-  from timeclock_schema.models import OvertimeEmail, Settings
+LOGGER: Final = logging.getLogger(__name__)
+
+# Punches are read from this long before the week starts: a shift open across Monday's midnight, and the break allowance of
+# the days it touches, count in the week.
+LOOKBACK: Final = timedelta(days=14)
+# After a failed send, and after a database error, the next check comes this much later.
+SEND_RETRY: Final = timedelta(minutes=5)
+RETRY_DELAY: Final = timedelta(minutes=5)
+# One check at a time: the listener's and the runner's would otherwise both record the same email.
+_CHECK_LOCK: Final = asyncio.Lock()
 
 _WARNING = OvertimeEmailKind.WARNING
 _REACHED = OvertimeEmailKind.REACHED
 _RESET = OvertimeEmailKind.RESET
+_ACCRUING = frozenset({EmployeeState.WORKING, EmployeeState.ON_BREAK})
 
 
 @dataclass(frozen=True)
@@ -162,3 +188,213 @@ def render(due: Due, *, name: str, total: timedelta, lines: Lines, week_start: d
     f"[Overtime Hours Reset] {name} is back under {lowest} this week",
     f"After a change to their punches, {name} now has {total_text} of paid time this week ({week}), as of {at}. {again}",
   )
+
+
+class OvertimeEmailsJob(JobBase):
+  """One production database's overtime emails; its dynamic entry is re-planned by each check."""
+
+  def __init__(
+    self,
+    db: Database,
+    *,
+    send: Callable[[EmailMessage], None] = batch_send_emails,
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
+  ) -> None:
+    """The job for `db`, sending through `send` and reading the time from `now`.
+
+    Raises:
+      ValueError: `db` isn't production; the test database holds production's punches, so its emails would be real.
+    """
+    if not db.production:
+      raise ValueError(f"overtime emails run on the production database only, not {db.name}")
+    self.db = db
+    self.send = send
+    self.now = now
+    self._outage_alerted = False
+
+  async def check(self) -> datetime | None:  # noqa: C901, PLR0912, PLR0915 - one pass, read top to bottom
+    """Record the emails now due, send every unsent copy, and return when the next check is due (None: none planned).
+
+    Raises:
+      psycopg.Error: On a database error; the first step's writes then commit as a whole or not at all.
+    """
+    async with _CHECK_LOCK:
+      now = self.now()
+      week_start, week_end = week_bounds(now, SETTINGS.tz)
+      week_of = week_start.astimezone(SETTINGS.tz).date()
+      earliest: list[datetime] = []
+
+      async with await connect(self.db.name) as conn:
+        row = await (await conn.execute("SELECT * FROM config.settings")).fetchone()
+        assert row is not None  # config.settings always holds its one row
+        settings = Settings.model_validate(row)
+        lines = Lines.from_settings(settings)
+        employees = await (
+          await conn.execute(
+            "SELECT e.id, concat_ws(' ', e.first_name, e.middle_name, e.last_name) AS name, e.email,"
+            " e.overtime_emails_to_employee AS to_employee, e.overtime_emails_to_managers AS to_managers, g.name AS group_name"
+            " FROM employees e LEFT JOIN groups g ON g.id = e.group_id WHERE e.active ORDER BY e.id"
+          )
+        ).fetchall()
+        managers: defaultdict[str | None, list[str]] = defaultdict(list)
+        for m in await (await conn.execute("SELECT group_name, email FROM backend.group_manager_emails ORDER BY email")).fetchall():
+          managers[m["group_name"]].append(m["email"])
+        punch_rows = await (
+          await conn.execute(
+            "SELECT id, employee_id, kind, at, instance_id, automatic, received_at, db_login FROM punches WHERE at >= %s",
+            (week_start - LOOKBACK,),
+          )
+        ).fetchall()
+        punches: defaultdict[int, list[Punch]] = defaultdict(list)
+        for p in punch_rows:
+          punches[p["employee_id"]].append(Punch.model_validate(p))
+        corrections = [
+          PunchCorrection.model_validate(c)
+          for c in await (
+            await conn.execute(
+              "SELECT id, punch_id, action, new_at, new_kind, note, recorded_at FROM punch_corrections WHERE punch_id = ANY(%s)",
+              ([p["id"] for p in punch_rows],),
+            )
+          ).fetchall()
+        ]
+        history: defaultdict[int, list[OvertimeEmail | Due]] = defaultdict(list)
+        for h in await (
+          await conn.execute(
+            "SELECT id, employee_id, week_of, kind, warning_line, reached_line, resets, total, subject, body, created_at"
+            " FROM backend.overtime_emails WHERE week_of = %s ORDER BY id",
+            (week_of,),
+          )
+        ).fetchall():
+          history[h["employee_id"]].append(OvertimeEmail.model_validate(h))
+
+        for e in employees:
+          mine = punches[e["id"]]
+          state = build_timeline(mine, corrections, as_of=now).state
+          totals = total_hours(mine, corrections, settings=settings, tz=SETTINGS.tz, start=week_start, end=week_end, now=now)
+          status = Status(totals.worked + totals.paid_break, state is not EmployeeState.OFF, state in _ACCRUING)
+          # Compared case-insensitively, first spelling kept: the employee's own address leads.
+          addresses: dict[str, str] = {}
+          if e["email"] and e["to_employee"]:
+            addresses[e["email"].casefold()] = e["email"]
+          if e["to_managers"]:
+            for address in managers[e["group_name"]]:
+              addresses.setdefault(address.casefold(), address)
+          # `decide` reads only the stored rows: this check's own Dues are appended after it ran.
+          stored = [h for h in history[e["id"]] if isinstance(h, OvertimeEmail)]
+          for due in decide(status, stored, lines):
+            subject, body = render(
+              due, name=e["name"], total=status.total, lines=lines, week_start=week_of, now_local=now.astimezone(SETTINGS.tz)
+            )
+            inserted = await (
+              await conn.execute(
+                "INSERT INTO backend.overtime_emails (employee_id, week_of, kind, warning_line, reached_line, resets, total,"
+                " subject, body) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                (
+                  e["id"],
+                  week_of,
+                  due.kind.value,
+                  due.warning_line,
+                  due.reached_line,
+                  None if due.resets is None else sorted(k.value for k in due.resets),
+                  status.total,
+                  subject,
+                  body,
+                ),
+              )
+            ).fetchone()
+            assert inserted is not None
+            for address in addresses.values():
+              await conn.execute(
+                "INSERT INTO backend.overtime_email_copies (email_id, address) VALUES (%s, %s)", (inserted["id"], address)
+              )
+            history[e["id"]].append(due)
+          if (when := next_due(status, done(history[e["id"]], lines), lines, now)) is not None:
+            earliest.append(when)
+        # A warning still unsent once its employee's reached email exists is stale; that email says it all.
+        await conn.execute(
+          "UPDATE backend.overtime_email_copies c SET error = 'superseded by the reached email'"
+          " FROM backend.overtime_emails w WHERE c.email_id = w.id AND w.kind = 'warning' AND w.week_of = %s"
+          " AND c.sent_at IS NULL AND c.error IS NULL AND EXISTS ("
+          "SELECT FROM backend.overtime_emails r WHERE r.employee_id = w.employee_id AND r.week_of = w.week_of"
+          " AND r.kind = 'reached' AND r.id > w.id)",
+          (week_of,),
+        )
+
+      # A punch dated ahead takes effect then, so a line may be crossed at that moment.
+      earliest.extend(
+        effective.at
+        for effective in apply_corrections([p for mine in punches.values() for p in mine], corrections)
+        if effective.at > now
+      )
+
+      async with await connect(self.db.name) as conn:
+        pending = await (
+          await conn.execute(
+            "SELECT c.email_id, c.address, m.subject, m.body FROM backend.overtime_email_copies c"
+            " JOIN backend.overtime_emails m ON m.id = c.email_id"
+            " WHERE c.sent_at IS NULL AND c.error IS NULL ORDER BY c.email_id, c.address"
+          )
+        ).fetchall()
+      for copy in pending:
+        message = prepare_email_message(
+          {
+            "subject": copy["subject"],
+            "body": copy["body"],
+            "from_addr": Address(display_name="SFT Timeclock", addr_spec=str(SETTINGS.alerts_email)),
+            "to_addrs": [Address(addr_spec=copy["address"])],
+          }
+        )
+        error: str | None = None
+        try:
+          # Blocking SMTP: a worker thread keeps the relay's loop free.
+          await asyncio.to_thread(self.send, message)
+        except smtplib.SMTPRecipientsRefused as refusal:
+          # This address alone fails; the others still go.
+          error = str(refusal)
+          alert("Overtime email refused", f"{copy['address']}: {refusal}", wait=False)
+        except (smtplib.SMTPException, OSError) as failure:
+          if not self._outage_alerted:
+            alert("Overtime emails can't be sent", str(failure), wait=False)
+            self._outage_alerted = True
+          earliest.append(now + SEND_RETRY)
+          break
+        else:
+          self._outage_alerted = False
+        async with await connect(self.db.name) as conn:
+          await conn.execute(
+            "UPDATE backend.overtime_email_copies SET sent_at = CASE WHEN %(error)s::text IS NULL THEN now() END, error = %(error)s"
+            " WHERE email_id = %(id)s AND address = %(address)s",
+            {"error": error, "id": copy["email_id"], "address": copy["address"]},
+          )
+      return min(earliest, default=None)
+
+  @override
+  async def main(self, scheduled_for: datetime) -> None:
+    """One check, then plan the next at the time it returns (none: the entry goes idle); a database error retries later."""
+    try:
+      next_at = await self.check()
+    except psycopg.Error as e:
+      # wait=False: the default joins the send threads on the loop for up to ~21 s.
+      alert("Overtime emails check failed", str(e), wait=False)
+      next_at = self.now() + RETRY_DELAY
+    if self.runner is None:  # the smoke test: nothing to schedule on
+      LOGGER.info("overtime emails: no runner, so the next check (%s) isn't scheduled", next_at)
+    elif next_at is None:
+      self.runner.remove(self.name)
+      LOGGER.info("overtime emails have nothing ahead; entry idle")
+    else:
+      self.runner.replace(self.name, Entry(self.name, At(next_at), self))
+      LOGGER.info("next overtime emails check at %s", next_at)
+
+  @override
+  async def on_failure(
+    self, scheduled_for: datetime, error: Exception, attempt: int, giving_up: bool, *, restart_before: datetime | None = None
+  ) -> None:
+    """Alert as every job does, then retry after `RETRY_DELAY`, so a bug can't end the emails."""
+    await super().on_failure(scheduled_for, error, attempt, giving_up, restart_before=restart_before)
+    runner = self.runner
+    assert runner is not None  # only a runner calls this, after registering the job
+    # A newer check already re-planned a superseded entry.
+    if runner.stopping or runner.next_run(self.name) != scheduled_for:
+      return
+    runner.replace(self.name, Entry(self.name, At(self.now() + RETRY_DELAY), self))
