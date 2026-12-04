@@ -11,6 +11,7 @@ import smtplib
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from email.errors import HeaderParseError
 from email.headerregistry import Address
 from typing import TYPE_CHECKING, Final, override
 
@@ -43,9 +44,11 @@ LOOKBACK: Final = timedelta(days=14)
 # After a failed send, and after a database error, the next check comes this much later.
 SEND_RETRY: Final = timedelta(minutes=5)
 RETRY_DELAY: Final = timedelta(minutes=5)
-# One check at a time: the listener's and the runner's would otherwise both record the same email.
 # SMTP codes from here are permanent failures.
 PERMANENT_FAILURE: Final = 500
+# While on a break the total can stall just under a line (past the paid allowance), so the next line is never "now + a second".
+BREAK_MIN_WAIT: Final = timedelta(seconds=30)
+# One check at a time: the listener's and the runner's would otherwise both record the same email.
 _CHECK_LOCK: Final = asyncio.Lock()
 # The tables whose changes can move a total, a recipient or a line (public tables arrive bare, others schema-qualified).
 WATCHED: Final = frozenset({"punches", "punch_corrections", "employees", "groups", "config.settings"})
@@ -163,7 +166,13 @@ def render(due: Due, *, name: str, total: timedelta, lines: Lines, week_start: d
   at = clock(now_local)
 
   if due.kind is _WARNING:
-    reach_at = clock(now_local + (lines.reached - total))
+    # Elapsed time added in UTC: wall-clock arithmetic is an hour off across a DST change.
+    reach_local = (
+      now_local + (lines.reached - total)
+      if now_local.tzinfo is None
+      else (now_local.astimezone(UTC) + (lines.reached - total)).astimezone(now_local.tzinfo)
+    )
+    reach_at = clock(reach_local)
     return (
       f"[Overtime Hours Warning] {name} will reach {reached_text} this week at about {reach_at}",
       (
@@ -319,7 +328,7 @@ class OvertimeEmailsJob(JobBase):
               )
             history[e["id"]].append(due)
           if (when := next_due(status, done(history[e["id"]], lines), lines, now)) is not None:
-            earliest.append(when)
+            earliest.append(max(when, now + BREAK_MIN_WAIT) if state is EmployeeState.ON_BREAK else when)
         # A warning still unsent once its employee's reached email exists is stale; that email says it all.
         await conn.execute(
           "UPDATE backend.overtime_email_copies c SET error = 'superseded by the reached email'"
@@ -348,7 +357,7 @@ class OvertimeEmailsJob(JobBase):
       for copy in pending:
         error: str | None = None
         try:
-          # An address that passes the database's checks can still fail to parse.
+          # An address that passes the database's and the page's checks can still fail to parse.
           message = prepare_email_message(
             {
               "subject": copy["subject"],
@@ -357,30 +366,43 @@ class OvertimeEmailsJob(JobBase):
               "to_addrs": [Address(addr_spec=copy["address"])],
             }
           )
-          # Blocking SMTP: a worker thread keeps the relay's loop free.
-          await asyncio.to_thread(self.send, message)
-        except (ValueError, smtplib.SMTPException, OSError) as failure:
-          # Permanent and this copy's own: it fails alone and the rest go, or one bad copy would block the queue.
-          if isinstance(failure, ValueError | smtplib.SMTPRecipientsRefused | smtplib.SMTPNotSupportedError) or (
-            isinstance(failure, smtplib.SMTPDataError) and failure.smtp_code >= PERMANENT_FAILURE
-          ):
-            error = str(failure)
-            alert("Overtime email refused", f"{copy['address']}: {failure}", wait=False)
-          else:
-            # Global (connection, sender, login, any 4xx): failing copies on it would drop every email.
-            if not self._outage_alerted:
-              alert("Overtime emails can't be sent", str(failure), wait=False)
-              self._outage_alerted = True
-            earliest.append(now + SEND_RETRY)
-            break
+        except (ValueError, HeaderParseError) as failure:
+          error = str(failure)
+          alert("Overtime email refused", f"{copy['address']}: {failure}", wait=False)
         else:
-          self._outage_alerted = False
+          try:
+            # Blocking SMTP: a worker thread keeps the relay's loop free.
+            await asyncio.to_thread(self.send, message)
+          except (smtplib.SMTPException, OSError) as failure:
+            # Permanent and this copy's own: it fails alone and the rest go, or one bad copy would block the queue. A
+            # non-ASCII address alone needs SMTPUTF8; for an ASCII one, "not supported" is the server (STARTTLS, AUTH).
+            if (
+              (
+                isinstance(failure, smtplib.SMTPRecipientsRefused)
+                and all(code >= PERMANENT_FAILURE for code, _ in failure.recipients.values())
+              )
+              or (isinstance(failure, smtplib.SMTPDataError) and failure.smtp_code >= PERMANENT_FAILURE)
+              or (isinstance(failure, smtplib.SMTPNotSupportedError) and not copy["address"].isascii())
+            ):
+              error = str(failure)
+              alert("Overtime email refused", f"{copy['address']}: {failure}", wait=False)
+            else:
+              # Global (connection, sender, login, any 4xx): failing copies on it would drop every email.
+              if not self._outage_alerted:
+                alert("Overtime emails can't be sent", str(failure), wait=False)
+                self._outage_alerted = True
+              earliest.append(now + SEND_RETRY)
+              break
+          else:
+            self._outage_alerted = False
         async with await connect(self.db.name) as conn:
           await conn.execute(
             "UPDATE backend.overtime_email_copies SET sent_at = CASE WHEN %(error)s::text IS NULL THEN now() END, error = %(error)s"
             " WHERE email_id = %(id)s AND address = %(address)s",
             {"error": error, "id": copy["email_id"], "address": copy["address"]},
           )
+      else:
+        self._outage_alerted = False  # a clean pass ends the outage even when nothing was left to send
       return min(earliest, default=None)
 
   @override
@@ -433,7 +455,7 @@ async def listen_for_changes(job: OvertimeEmailsJob) -> None:
           # One `notifies()` at a time: each holds the connection's lock while iterating.
           async for n in conn.notifies(stop_after=1):
             try:
-              watched = Notification.model_validate_json(n.payload).table in WATCHED
+              watched = watched or Notification.model_validate_json(n.payload).table in WATCHED
             except ValidationError:
               # NOTIFY needs no privilege, so any login can send a malformed payload; it mustn't restart the process.
               LOGGER.warning("ignored a malformed %s notification in %s: %.200r", NOTIFY_CHANNEL, db.name, n.payload)

@@ -4,6 +4,7 @@
 
 # Standard library imports
 from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 # Third party imports
 from timeclock_schema.enums import OvertimeEmailKind
@@ -177,3 +178,18 @@ def test_render_names_a_fractional_limit() -> None:
     Due(RESET, None, None, frozenset({REACHED})), name="Ann Smith", total=hm(37), lines=lines, week_start=week, now_local=at
   )
   assert body.endswith("The email at 37 hours 30 minutes will be sent again if they reach 37 hours 30 minutes.")
+
+
+def test_the_warning_time_counts_elapsed_time_across_a_dst_change() -> None:
+  # 00:30 EDT on the night clocks go back, two real hours later is 1:30 AM EST, not the 2:30 wall-clock arithmetic gives.
+  lines = Lines(hm(38), hm(40), 120)
+  now_local = datetime(2026, 11, 1, 0, 30, tzinfo=ZoneInfo("America/New_York"))
+  subject, _ = render(
+    Due(WARNING, lines.warning, None, None),
+    name="Ann Lee",
+    total=hm(38),
+    lines=lines,
+    week_start=date(2026, 10, 26),
+    now_local=now_local,
+  )
+  assert subject.endswith("at about 1:30 AM")

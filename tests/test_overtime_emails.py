@@ -20,7 +20,7 @@ from timeclock_schema.wire import NOTIFY_CHANNEL, Notification
 from timeclock_backend.bootstrap import bootstrap
 from timeclock_backend.databases import Database, connect
 from timeclock_backend.jobs import overtime_emails
-from timeclock_backend.jobs.overtime_emails import SEND_RETRY, OvertimeEmailsJob, listen_for_changes
+from timeclock_backend.jobs.overtime_emails import BREAK_MIN_WAIT, SEND_RETRY, OvertimeEmailsJob, listen_for_changes
 
 if TYPE_CHECKING:
   # Standard library imports
@@ -262,9 +262,11 @@ async def test_a_refused_address_fails_that_copy_alone(migrated: Database, alert
   await give(migrated, ann, hm(39, 30))
   outbox = Outbox()
   real = outbox.__call__
+  boss_attempts: list[None] = []
 
   def refuse_boss(message: EmailMessage) -> None:
     if str(message["To"]) == "boss@example.com":
+      boss_attempts.append(None)
       raise smtplib.SMTPRecipientsRefused({"boss@example.com": (550, b"no such user")})
     real(message)
 
@@ -279,7 +281,8 @@ async def test_a_refused_address_fails_that_copy_alone(migrated: Database, alert
   assert alerts[0][0] == "Overtime email refused"
   assert "boss@example.com" in alerts[0][1]
   await checker.check()
-  assert len(outbox.sent) == 2  # the refused copy isn't tried again
+  assert len(boss_attempts) == 1  # the refused copy isn't tried again
+  assert len(alerts) == 1
 
 
 async def test_an_unparseable_address_fails_that_copy_alone(migrated: Database, alerts: list[tuple[str, str]]) -> None:
@@ -444,6 +447,92 @@ async def test_unwatched_tables_trigger_nothing(migrated: Database, checks: list
     await asyncio.sleep(0.8)
     assert len(checks) == 1
     assert not task.done()
+  finally:
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+      await task
+
+
+async def test_a_header_parse_error_fails_that_copy_alone(migrated: Database, alerts: list[tuple[str, str]]) -> None:
+  ann = await add_employee(
+    migrated, "Ann", "ann@example..com"
+  )  # passes the database's check; the address parser raises HeaderParseError
+  await give(migrated, ann, hm(39, 30))
+  outbox = Outbox()
+  await job(migrated, outbox).check()
+  assert outbox.to == ["boss@example.com", "lead@example.com"]
+  by_address = {c["address"]: c for c in await copy_rows(migrated)}
+  assert by_address["ann@example..com"]["error"] is not None
+  assert [a[0] for a in alerts] == ["Overtime email refused"]
+
+
+@pytest.mark.parametrize(
+  ("failure", "alone"),
+  [
+    (smtplib.SMTPRecipientsRefused({"ann@example.com": (550, b"no such user")}), True),
+    (smtplib.SMTPRecipientsRefused({"ann@example.com": (451, b"try later")}), False),
+    (smtplib.SMTPNotSupportedError("STARTTLS extension not supported by server."), False),
+  ],
+)
+async def test_only_permanent_refusals_fail_a_copy(
+  migrated: Database, alerts: list[tuple[str, str]], failure: Exception, alone: bool
+) -> None:
+  ann = await add_employee(migrated, "Ann", "ann@example.com", managers=False)
+  await give(migrated, ann, hm(39, 30))
+  outbox = Outbox()
+  outbox.failure = failure
+  next_at = await job(migrated, outbox).check()
+  [copy] = await copy_rows(migrated)
+  if alone:
+    assert next_at == NOW + timedelta(minutes=30)  # no retry: only the reached line is ahead
+    assert copy["error"] is not None
+    assert [a[0] for a in alerts] == ["Overtime email refused"]
+  else:
+    assert next_at == NOW + SEND_RETRY
+    assert copy["error"] is None
+    assert copy["sent_at"] is None
+    assert [a[0] for a in alerts] == ["Overtime emails can't be sent"]
+
+
+async def test_an_outage_alerts_once_until_a_clean_check(migrated: Database, alerts: list[tuple[str, str]]) -> None:
+  ann = await add_employee(migrated, "Ann", "ann@example.com", managers=False)
+  await give(migrated, ann, hm(39, 30))
+  outbox, clock = Outbox(), Clock()
+  outbox.failure = OSError("down")
+  checker = job(migrated, outbox, clock)
+  await checker.check()
+  await checker.check()
+  assert len(alerts) == 1
+  outbox.failure = None
+  await checker.check()  # the warning goes out
+  outbox.failure = OSError("down again")
+  clock.at = NOW + timedelta(minutes=30)  # the reached email, which can't be sent
+  await checker.check()
+  assert [a[0] for a in alerts] == ["Overtime emails can't be sent"] * 2
+
+
+async def test_a_break_waits_at_least_the_minimum_for_the_next_check(migrated: Database) -> None:
+  ann = await add_employee(migrated, "Ann", "ann@example.com")
+  await give(migrated, ann, hm(39, 29) + timedelta(seconds=50))  # 10 s under the warning line
+  await add_punch(migrated, ann, "break_start", NOW - timedelta(minutes=1))
+  assert await job(migrated, Outbox()).check() == NOW + BREAK_MIN_WAIT
+
+
+async def test_a_punch_and_an_unwatched_notification_together_trigger_a_check(migrated: Database, checks: list[None]) -> None:
+  ann = await add_employee(migrated, "Ann")
+  task, _ = await listening(migrated, checks)
+  try:
+    async with await connect(migrated.name) as conn:
+      await conn.execute(
+        "INSERT INTO punches (id, employee_id, kind, at, instance_id) VALUES (%s, %s, 'clock_in', %s, 'test')",
+        (uuid4(), ann, NOW - timedelta(hours=10)),
+      )
+      await conn.execute(
+        "SELECT pg_notify(%s, %s)", (NOTIFY_CHANNEL, Notification(table="rules", op="INSERT", id="1").model_dump_json())
+      )
+    await wait_for(lambda: len(checks) == 2)
+    await asyncio.sleep(0.6)
+    assert len(checks) == 2
   finally:
     task.cancel()
     with suppress(asyncio.CancelledError):
