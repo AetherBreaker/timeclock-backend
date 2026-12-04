@@ -41,6 +41,8 @@ LOOKBACK: Final = timedelta(days=14)
 SEND_RETRY: Final = timedelta(minutes=5)
 RETRY_DELAY: Final = timedelta(minutes=5)
 # One check at a time: the listener's and the runner's would otherwise both record the same email.
+# SMTP codes from here are permanent failures.
+PERMANENT_FAILURE: Final = 500
 _CHECK_LOCK: Final = asyncio.Lock()
 
 _WARNING = OvertimeEmailKind.WARNING
@@ -336,28 +338,33 @@ class OvertimeEmailsJob(JobBase):
           )
         ).fetchall()
       for copy in pending:
-        message = prepare_email_message(
-          {
-            "subject": copy["subject"],
-            "body": copy["body"],
-            "from_addr": Address(display_name="SFT Timeclock", addr_spec=str(SETTINGS.alerts_email)),
-            "to_addrs": [Address(addr_spec=copy["address"])],
-          }
-        )
         error: str | None = None
         try:
+          # An address that passes the database's checks can still fail to parse.
+          message = prepare_email_message(
+            {
+              "subject": copy["subject"],
+              "body": copy["body"],
+              "from_addr": Address(display_name="SFT Timeclock", addr_spec=str(SETTINGS.alerts_email)),
+              "to_addrs": [Address(addr_spec=copy["address"])],
+            }
+          )
           # Blocking SMTP: a worker thread keeps the relay's loop free.
           await asyncio.to_thread(self.send, message)
-        except smtplib.SMTPRecipientsRefused as refusal:
-          # This address alone fails; the others still go.
-          error = str(refusal)
-          alert("Overtime email refused", f"{copy['address']}: {refusal}", wait=False)
-        except (smtplib.SMTPException, OSError) as failure:
-          if not self._outage_alerted:
-            alert("Overtime emails can't be sent", str(failure), wait=False)
-            self._outage_alerted = True
-          earliest.append(now + SEND_RETRY)
-          break
+        except (ValueError, smtplib.SMTPException, OSError) as failure:
+          # Permanent and this copy's own: it fails alone and the rest go, or one bad copy would block the queue.
+          if isinstance(failure, ValueError | smtplib.SMTPRecipientsRefused | smtplib.SMTPNotSupportedError) or (
+            isinstance(failure, smtplib.SMTPDataError) and failure.smtp_code >= PERMANENT_FAILURE
+          ):
+            error = str(failure)
+            alert("Overtime email refused", f"{copy['address']}: {failure}", wait=False)
+          else:
+            # Global (connection, sender, login, any 4xx): failing copies on it would drop every email.
+            if not self._outage_alerted:
+              alert("Overtime emails can't be sent", str(failure), wait=False)
+              self._outage_alerted = True
+            earliest.append(now + SEND_RETRY)
+            break
         else:
           self._outage_alerted = False
         async with await connect(self.db.name) as conn:

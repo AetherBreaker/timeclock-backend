@@ -187,13 +187,14 @@ async def test_no_email_on_file_still_tells_the_managers(migrated: Database) -> 
 
 async def test_an_address_on_both_lists_gets_one_copy(migrated: Database) -> None:
   async with await connect(migrated.name) as conn:
+    await conn.execute("DELETE FROM backend.group_manager_emails WHERE email = 'lead@example.com'")
     await conn.execute("INSERT INTO backend.group_manager_emails (group_name, email) VALUES ('default', 'ann@example.com')")
   ann = await add_employee(migrated, "Ann", "Ann@Example.com")
   await give(migrated, ann, hm(39, 30))
   outbox = Outbox()
   await job(migrated, outbox).check()
-  assert outbox.to == ["Ann@Example.com", "boss@example.com", "lead@example.com"]  # ann@ on both lists is one address
-  assert len(await copy_rows(migrated)) == 3
+  assert outbox.to == ["Ann@Example.com", "boss@example.com"]  # ann@ on both lists is one address
+  assert len(await copy_rows(migrated)) == 2
 
 
 async def test_inactive_employees_get_nothing(migrated: Database) -> None:
@@ -275,6 +276,47 @@ async def test_a_refused_address_fails_that_copy_alone(migrated: Database, alert
   assert "boss@example.com" in alerts[0][1]
   await checker.check()
   assert len(outbox.sent) == 2  # the refused copy isn't tried again
+
+
+async def test_an_unparseable_address_fails_that_copy_alone(migrated: Database, alerts: list[tuple[str, str]]) -> None:
+  ann = await add_employee(migrated, "Ann", "ann,lee@example.com")  # passes the database's checks, not the address parser
+  await give(migrated, ann, hm(39, 30))
+  outbox = Outbox()
+  await job(migrated, outbox).check()
+  assert outbox.to == ["boss@example.com", "lead@example.com"]
+  by_address = {c["address"]: c for c in await copy_rows(migrated)}
+  assert by_address["ann,lee@example.com"]["error"] is not None
+  assert all(c["sent_at"] is not None for a, c in by_address.items() if a != "ann,lee@example.com")
+  assert [a[0] for a in alerts] == ["Overtime email refused"]
+
+
+async def test_a_permanent_data_error_fails_that_copy_alone(migrated: Database, alerts: list[tuple[str, str]]) -> None:
+  ann = await add_employee(migrated, "Ann", "ann@example.com")
+  await give(migrated, ann, hm(39, 30))
+  outbox = Outbox()
+
+  def reject_boss(message: EmailMessage) -> None:
+    if str(message["To"]) == "boss@example.com":
+      raise smtplib.SMTPDataError(550, b"rejected")
+    outbox(message)
+
+  await OvertimeEmailsJob(migrated, send=reject_boss, now=Clock()).check()
+  assert outbox.to == ["ann@example.com", "lead@example.com"]
+  by_address = {c["address"]: c for c in await copy_rows(migrated)}
+  assert by_address["boss@example.com"]["error"] is not None
+  assert [a[0] for a in alerts] == ["Overtime email refused"]
+
+
+async def test_a_temporary_data_error_is_an_outage(migrated: Database, alerts: list[tuple[str, str]]) -> None:
+  ann = await add_employee(migrated, "Ann", "ann@example.com", managers=False)
+  await give(migrated, ann, hm(39, 30))
+  outbox = Outbox()
+  outbox.failure = smtplib.SMTPDataError(451, b"try later")
+  assert await job(migrated, outbox).check() == NOW + SEND_RETRY
+  [copy] = await copy_rows(migrated)
+  assert copy["sent_at"] is None
+  assert copy["error"] is None
+  assert [a[0] for a in alerts] == ["Overtime emails can't be sent"]
 
 
 async def test_a_pending_warning_is_superseded_by_reached(migrated: Database) -> None:
