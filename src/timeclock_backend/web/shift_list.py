@@ -65,7 +65,7 @@ async def draw_shift_list(  # noqa: C901, PLR0915 - one page: its state, its rea
   now: Callable[[], datetime],
   query: Mapping[str, str],
 ) -> None:
-  """Draw the list below the frame, from the `/` URL's `week`, `employee`, `group`, `role` and `attention`."""
+  """Draw the list below the frame, from the `/` URL's `week`, `employee`, `group`, `role`, `hours`, `salaried` and `attention`."""
   # Captured now: a live update runs outside any request, where app.storage can't tell whose browser it is.
   storage, session, client = app.storage.user, app.storage.browser, context.client
   chosen = prefs()
@@ -77,6 +77,8 @@ async def draw_shift_list(  # noqa: C901, PLR0915 - one page: its state, its rea
   employee = int(v) if (v := query.get("employee", "")).isdigit() else None
   group = int(v) if (v := query.get("group", "")).isdigit() else None
   role = v if (v := query.get("role")) in set(EmployeeRole) else None
+  line = v if (v := query.get("hours")) in {"warning", "over"} else None  # the Hours filter: the line to reach; None is All
+  salaried = query.get("salaried") == "1"  # Include salaried, which only matters while `hours` is set
   attention = query.get("attention") or None
   # The last read: (context, punches by employee, the week's Monday, its bounds, the read's now); None until one works.
   data: tuple[Context, dict[int, list[PagePunch]], date, datetime, datetime, datetime] | None = None
@@ -85,8 +87,16 @@ async def draw_shift_list(  # noqa: C901, PLR0915 - one page: its state, its rea
   reading = asyncio.Lock()  # a live wake and a click read in turn, so an older read never lands over a newer one
 
   def address() -> str:
-    params = {"week": week, "employee": employee, "group": group, "role": role, "attention": attention}
-    present = {k: str(v) for k, v in params.items() if v is not None}
+    params = {
+      "week": week,
+      "employee": employee,
+      "group": group,
+      "role": role,
+      "hours": line,
+      "salaried": salaried or None,
+      "attention": attention,
+    }
+    present = {k: "1" if v is True else str(v) for k, v in params.items() if v is not None}
     return f"/?{urlencode(present)}" if present else "/"
 
   async def reread(*, touch: bool) -> None:
@@ -131,10 +141,19 @@ async def draw_shift_list(  # noqa: C901, PLR0915 - one page: its state, its rea
       if (group is None or p.group_id == group) and (role is None or p.role == role)
     ]
     employee = employee if any(p.id == employee for p in people) else None
-    options: list[tuple[ui.select, dict[Any, str], int | None]] = [
+    options: list[tuple[ui.select, dict[Any, str], Any]] = [
       (employee_select, {None: "All employees", **{p.id: f"{p.name} · ID {p.username}" for p in people}}, employee),
       (group_select, {None: "All groups", **dict(sorted(ctx.groups.items(), key=lambda g: g[1].casefold()))}, group),
     ]
+    limit = timedelta(seconds=int(ctx.settings.weekly_hours_alert * 3600))
+    warning = limit - timedelta(minutes=ctx.settings.overtime_warning_minutes)
+    options.append(
+      (
+        hours_select,
+        {None: "All hours", "warning": f"At or past the warning ({text.hm(warning)})", "over": f"At or over {text.hm(limit)}"},
+        line,
+      )
+    )
     for select, wanted, value in options:
       if select.options != wanted:
         select.set_options(wanted, value=value)
@@ -149,12 +168,17 @@ async def draw_shift_list(  # noqa: C901, PLR0915 - one page: its state, its rea
     return lambda: go((week or (data[2] if data else now().astimezone(settings.tz).date())) + timedelta(days=days))
 
   def choose(name: str, e: ValueChangeEventArguments) -> None:
-    nonlocal employee, group, role
+    nonlocal employee, group, role, line, salaried
     match name:
       case "employee":
         employee = e.value
       case "group":
         group = e.value
+      case "hours":
+        line = e.value
+        salaried_switch.set_visibility(line is not None)
+      case "salaried":
+        salaried = e.value
       case _:
         role = e.value
     if name != "employee" and data is not None:
@@ -185,8 +209,9 @@ async def draw_shift_list(  # noqa: C901, PLR0915 - one page: its state, its rea
     """Drop every filter but the week."""
     nonlocal attention
     attention = None
-    for select in (role_select, group_select, employee_select):  # one that changes fires `choose`
+    for select in (hours_select, role_select, group_select, employee_select):  # one that changes fires `choose`
       select.set_value(None)
+    salaried_switch.set_value(False)
     ui.navigate.history.replace(address())
     rows.refresh()
 
@@ -248,13 +273,26 @@ async def draw_shift_list(  # noqa: C901, PLR0915 - one page: its state, its rea
         .classes("filter")
         .mark("filter-role")
       )
+      # Its options come with the read (fit_filters), from the settings' lines.
+      hours_select = (
+        ui.select({None: "All hours"}, value=None, label="Hours", on_change=lambda e: choose("hours", e))
+        .props("outlined dense options-dense")
+        .classes("filter")
+        .mark("filter-hours")
+      )
+      salaried_switch = (
+        ui.switch("Include salaried", value=salaried, on_change=lambda e: choose("salaried", e))
+        .classes("toggle")
+        .mark("include-salaried")
+      )
+      salaried_switch.set_visibility(line is not None)
       with ui.button(on_click=clear).props("flat no-caps").classes("link-button").mark("clear-filters") as clear_button:
         ui.element("span").classes("page-icon icon-close")
         ui.label("Clear filters")
 
     @ui.refreshable
     def rows() -> None:  # noqa: C901, PLR0912, PLR0915 - the list's one drawing pass
-      clear_button.set_enabled(any(v is not None for v in (employee, group, role, attention)))
+      clear_button.set_enabled(any(v is not None for v in (employee, group, role, line, attention)))
       if down or data is None:
         with ui.row().classes("callout orange"):
           ui.element("span").classes("page-icon icon-warning")
@@ -271,6 +309,14 @@ async def draw_shift_list(  # noqa: C901, PLR0915 - one page: its state, its rea
           continue
         if role is not None and person.role != role:
           continue
+        if line is not None:
+          # Their paid total against the chosen line, as the card shows it; salaried (overtime emails to managers off)
+          # only when asked for.
+          limit = timedelta(seconds=int(ctx.settings.weekly_hours_alert * 3600))
+          floor = limit if line == "over" else limit - timedelta(minutes=ctx.settings.overtime_warning_minutes)
+          paid = week_hours(theirs, settings=ctx.settings, tz=tz, week=(start, end), now=at)
+          if paid.worked + paid.paid_break < floor or not (salaried or person.overtime_emails_to_managers):
+            continue
         found = []
         every = entries(theirs, as_of=at)
         over = over_breaks(every, limit=ctx.settings.max_breaks_per_day, tz=tz)
