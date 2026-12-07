@@ -13,6 +13,7 @@
     "nicegui>=3.18,<4",
     "psycopg[binary]>=3.2.10",
     "psycopg-pool>=3.3.3",
+    "timeclock-afis>=0.2.0",
     "timeclock-schema>=0.23.0",
     "tzdata>=2026.5",
     "xlsxwriter>=3.3.1",
@@ -209,7 +210,7 @@
       known-first-party  = ["timeclock_backend"]
       # Installed from the index, never a sibling checkout: CI has no ../aeth_ext/src, so both
       # environments must sort it the same way.
-      known-third-party  = ["aeth_ext", "timeclock_schema"]
+      known-third-party  = ["aeth_ext", "timeclock_afis", "timeclock_schema"]
 
       [tool.ruff.lint.isort.import-heading]
         first-party      = "First party imports"
@@ -255,6 +256,7 @@
   [tool.uv.sources]
     aeth-devkit         = [{ index = "SFTPyPI" }]
     aeth-ext            = [{ index = "SFTPyPI" }]
+    timeclock-afis      = [{ index = "SFTPyPI" }]
     timeclock-schema    = [{ index = "SFTPyPI" }]
     devkit-container    = [{ index = "SFTPyPI" }]
     devkit-templates    = [{ index = "SFTPyPI" }]
