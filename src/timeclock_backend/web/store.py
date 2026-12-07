@@ -71,6 +71,8 @@ class Person:
   phone: str | None
   email: str | None
   fingerprint_exempt: bool
+  overtime_emails_to_managers: bool
+  """Off marks a salaried employee: no overtime emails to managers, so the Hours filter hides them unless asked."""
   updated_at: datetime
   fingerprints: int
   added_by: str | None
@@ -110,7 +112,7 @@ async def load_context(conn: AsyncConnection[DictRow], *, default_tz: ZoneInfo) 
   people = await (
     await conn.execute(
       "SELECT e.id, e.first_name, e.middle_name, e.last_name, e.pin_username AS username, e.role, e.active, e.group_id,"
-      " e.phone, e.email, e.fingerprint_exempt, e.updated_at, e.db_login AS added_by,"
+      " e.phone, e.email, e.fingerprint_exempt, e.overtime_emails_to_managers, e.updated_at, e.db_login AS added_by,"
       " (SELECT count(*) FROM fingerprints f WHERE f.employee_id = e.id) AS fingerprints"
       " FROM employees e"
     )

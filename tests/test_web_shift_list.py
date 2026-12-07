@@ -17,6 +17,7 @@ if TYPE_CHECKING:
   from uuid import UUID
 
   # Third party imports
+  import pytest
   from page_sim import DbPage, PageUnderTest
 
 NY = ZoneInfo("America/New_York")
@@ -460,13 +461,18 @@ async def test_clear_filters_drops_every_filter_but_the_week(db_page: DbPage) ->
   [button] = db_page.user.find(marker="clear-filters").elements
   assert isinstance(button, ui.button)
   assert button.enabled
+  _set(db_page, "filter-hours", "over")  # this week has no shifts at the line: the list empties until cleared
+  _switch(db_page, value=True)
+  [salaried] = db_page.user.find(marker="include-salaried").elements
+  assert isinstance(salaried, ui.switch)
   db_page.user.find(marker="clear-filters").click()
   await db_page.user.should_see(marker=f"row-{rows[0]}")
   await db_page.user.should_see(marker=f"row-{rows[1]}")
-  for marker in ("filter-employee", "filter-group", "filter-role"):
+  for marker in ("filter-employee", "filter-group", "filter-role", "filter-hours"):
     [select] = db_page.user.find(marker=marker).elements
     assert isinstance(select, ui.select)
     assert select.value is None
+  assert not salaried.value
   assert not button.enabled
 
 
@@ -537,3 +543,184 @@ async def test_two_long_breaks_count_on_one_chip(db_page: DbPage) -> None:
   await db_page.user.should_see(marker=f"row-{first}")
   await db_page.user.should_see("2 long breaks")
   await db_page.user.should_see(marker="attention-long_break", content="1 shift with a long break")
+
+
+def _week(page: DbPage, employee: int, minutes: int, *, automatic: bool = False) -> None:
+  """Closed shifts over the days up to the page's now (Thu 9:00 AM): 12 hours at most each, `minutes` in all (44:30 at most)."""
+  for day, clock in ((2, "07:00"), (3, "07:00"), (4, "07:00"), (5, "00:30")):
+    chunk = min(720, minutes)
+    if chunk <= 0:
+      return
+    minutes -= chunk
+    start = _ny(day, clock)
+    page.db.punch(employee, "clock_in", start)
+    page.db.punch(employee, "clock_out", start + timedelta(minutes=chunk), automatic=automatic and minutes == 0)
+
+
+def _salaried(page: DbPage, employee: int) -> None:
+  with page.db.admin() as c:
+    c.execute("UPDATE employees SET overtime_emails_to_managers = false WHERE id = %s", (employee,))
+
+
+def _switch(page: DbPage, *, value: bool) -> None:
+  assert page.user.client is not None
+  with page.user.client:
+    [switch] = page.user.find(marker="include-salaried").elements
+    assert isinstance(switch, ui.switch)
+    switch.set_value(value)
+
+
+async def test_the_hours_filter_keeps_people_at_or_past_the_chosen_line(db_page: DbPage) -> None:
+  ann, bob = db_page.db.employees
+  _week(db_page, ann, 39 * 60 + 45)
+  _week(db_page, bob, 38 * 60)
+  await db_page.user.open("/")
+  await db_page.user.should_see(marker=f"employee-{bob}")
+  _set(db_page, "filter-hours", "warning")
+  await db_page.user.should_not_see(marker=f"employee-{bob}")
+  assert _cards(db_page) == [f"employee-{ann}"]
+  _set(db_page, "filter-hours", "over")
+  await db_page.user.should_see("No shifts this week.")
+  _shift(db_page, ann, 5, "05:00", "05:25")  # 40:10
+  await db_page.user.open("/?hours=warning")
+  await db_page.user.should_see(marker=f"employee-{ann}")
+  assert _cards(db_page) == [f"employee-{ann}"]
+  await db_page.user.open("/?hours=over")
+  await db_page.user.should_see(marker=f"employee-{ann}")
+  assert _cards(db_page) == [f"employee-{ann}"]
+
+
+async def test_salaried_are_hidden_until_included(db_page: DbPage) -> None:
+  ann, bob = db_page.db.employees
+  _week(db_page, ann, 41 * 60)
+  _week(db_page, bob, 41 * 60)
+  _salaried(db_page, bob)
+  await db_page.user.open("/")
+  await db_page.user.should_not_see(marker="include-salaried")  # Hours is All
+  _set(db_page, "filter-hours", "over")
+  [switch] = db_page.user.find(marker="include-salaried").elements
+  assert isinstance(switch, ui.switch)
+  await db_page.user.should_not_see(marker=f"employee-{bob}")
+  assert _cards(db_page) == [f"employee-{ann}"]
+  _switch(db_page, value=True)
+  await db_page.user.should_see(marker=f"employee-{bob}")
+  assert _cards(db_page) == [f"employee-{ann}", f"employee-{bob}"]
+  _set(db_page, "filter-hours", None)
+  assert not switch.visible
+
+
+async def test_salaried_show_while_hours_is_all(db_page: DbPage) -> None:
+  bob = db_page.db.employees[1]
+  _week(db_page, bob, 41 * 60)
+  _salaried(db_page, bob)
+  await db_page.user.open("/")
+  await db_page.user.should_see(marker=f"employee-{bob}")
+
+
+async def test_the_attention_bar_counts_only_the_filtered_employees(db_page: DbPage) -> None:
+  ann, bob = db_page.db.employees
+  _week(db_page, ann, 40 * 60 + 10, automatic=True)
+  _week(db_page, bob, 30 * 60, automatic=True)
+  await db_page.user.open("/")
+  await db_page.user.should_see("2 shifts need attention this week:")
+  _set(db_page, "filter-hours", "over")
+  await db_page.user.should_see("1 shift needs attention this week:")
+  assert _cards(db_page) == [f"employee-{ann}"]
+
+
+async def test_an_open_shift_counts_to_the_read(db_page: DbPage) -> None:
+  # The page's clock is Thu 9:00 AM; the shift opened 45 minutes before it. 39:30 closed alone is only at the warning.
+  ann = db_page.db.employees[0]
+  _week(db_page, ann, 39 * 60 + 30)
+  db_page.db.punch(ann, "clock_in", _ny(5, "08:15"))
+  await db_page.user.open("/?hours=warning")
+  await db_page.user.should_see(marker=f"employee-{ann}")
+  await db_page.user.open("/?hours=over")
+  await db_page.user.should_see(marker=f"employee-{ann}")
+
+
+async def test_the_lines_follow_the_settings(db_page: DbPage) -> None:
+  ann = db_page.db.employees[0]
+  with db_page.db.admin() as c:
+    c.execute("UPDATE config.settings SET weekly_hours_alert = 37.5, overtime_warning_minutes = 60")
+  _week(db_page, ann, 37 * 60)
+  await db_page.user.open("/")
+  [select] = db_page.user.find(marker="filter-hours").elements
+  assert isinstance(select, ui.select)
+  assert select.options == {None: "All hours", "warning": "At or past the warning (36:30)", "over": "At or over 37:30"}
+  _set(db_page, "filter-hours", "warning")
+  await db_page.user.should_see(marker=f"employee-{ann}")
+  _set(db_page, "filter-hours", "over")
+  await db_page.user.should_see("No shifts this week.")
+
+
+async def test_the_hours_filter_opens_from_the_address(db_page: DbPage) -> None:
+  ann, bob = db_page.db.employees
+  _week(db_page, ann, 41 * 60)
+  _week(db_page, bob, 41 * 60)
+  _salaried(db_page, bob)
+  await db_page.user.open("/?hours=over&salaried=1")
+  await db_page.user.should_see(marker=f"employee-{bob}")
+  [select] = db_page.user.find(marker="filter-hours").elements
+  [switch] = db_page.user.find(marker="include-salaried").elements
+  assert isinstance(select, ui.select)
+  assert isinstance(switch, ui.switch)
+  assert select.value == "over"
+  assert switch.value
+  assert _cards(db_page) == [f"employee-{ann}", f"employee-{bob}"]
+  await db_page.user.open("/?hours=bogus&salaried=1")
+  await db_page.user.should_see(marker=f"employee-{bob}")
+  [select] = db_page.user.find(marker="filter-hours").elements
+  assert isinstance(select, ui.select)
+  assert select.value is None
+
+
+async def test_all_hours_forgets_include_salaried_and_the_address_follows(db_page: DbPage, monkeypatch: pytest.MonkeyPatch) -> None:
+  ann, bob = db_page.db.employees
+  _week(db_page, ann, 41 * 60)
+  _week(db_page, bob, 41 * 60)
+  _salaried(db_page, bob)
+  addresses: list[str] = []
+  monkeypatch.setattr(ui.navigate.history, "replace", addresses.append)
+  await db_page.user.open("/")
+  _set(db_page, "filter-hours", "over")
+  [switch] = db_page.user.find(marker="include-salaried").elements
+  assert isinstance(switch, ui.switch)
+  assert addresses[-1] == "/?hours=over"
+  _switch(db_page, value=True)
+  assert addresses[-1] == "/?hours=over&salaried=1"
+  _set(db_page, "filter-hours", None)
+  assert addresses[-1] == "/"
+  assert not switch.value
+  _set(db_page, "filter-hours", "over")
+  assert not switch.value
+  assert addresses[-1] == "/?hours=over"
+  await db_page.user.should_not_see(marker=f"employee-{bob}")
+
+
+async def test_a_total_exactly_on_a_line_is_at_it(db_page: DbPage) -> None:
+  ann = db_page.db.employees[0]
+  _week(db_page, ann, 39 * 60 + 30)  # the default warning line
+  await db_page.user.open("/?hours=warning")
+  await db_page.user.should_see(marker=f"employee-{ann}")
+  await db_page.user.open("/?hours=over")
+  await db_page.user.should_see("No shifts this week.")
+  _shift(db_page, ann, 5, "05:00", "05:30")  # 40:00, the limit
+  await db_page.user.open("/?hours=over")
+  await db_page.user.should_see(marker=f"employee-{ann}")
+
+
+async def test_hours_alone_enables_clear_filters(db_page: DbPage) -> None:
+  ann, bob = db_page.db.employees
+  _week(db_page, ann, 41 * 60)
+  _week(db_page, bob, 30 * 60)
+  await db_page.user.open("/?hours=over")
+  [button] = db_page.user.find(marker="clear-filters").elements
+  assert isinstance(button, ui.button)
+  assert button.enabled
+  db_page.user.find(marker="clear-filters").click()
+  await db_page.user.should_see(marker=f"employee-{bob}")
+  [select] = db_page.user.find(marker="filter-hours").elements
+  assert isinstance(select, ui.select)
+  assert select.value is None
+  assert not button.enabled
