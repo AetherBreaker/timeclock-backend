@@ -18,6 +18,7 @@ import pytest
 from psycopg import sql
 
 # First party imports
+from timeclock_backend import afis_refine as afis_refine_core
 from timeclock_backend.bootstrap import bootstrap
 from timeclock_backend.databases import Database, connect
 from timeclock_backend.jobs import afis_refine
@@ -371,6 +372,27 @@ async def test_a_pruned_image_skips_only_that_finger(migrated: Database, monkeyp
   assert len(await versions(migrated, f)) == 1
   assert await versions(migrated, g) == []
   assert await changes(migrated) == ["rebuild"]
+
+
+FIVE = ["ridges-0a", "ridges-0b", "ridges-1a", "ridges-2a", "ridges-0a"]
+
+
+async def test_screening_builds_one_matcher_per_scan(migrated: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+  """Agreement builds one per candidate; screening one per scan, however many fingers it screens."""
+  built: list[None] = []
+  real = afis_refine_core.Matcher
+
+  def counted(template: Any) -> Any:
+    built.append(None)
+    return real(template)
+
+  monkeypatch.setattr(afis_refine_core, "Matcher", counted)
+  e, other = await add_employee(migrated), await add_employee(migrated)
+  for employee, finger in ((e, "right_index"), (e, "left_index"), (other, "right_index")):
+    await add_scans(migrated, employee, await add_fingerprint(migrated, employee, finger), FIVE)
+  row = await run(migrated)
+  assert row["status"] == "done"
+  assert len(built) == 15 + 15  # agreement's 3 x 5, then the 15 scans once each
 
 
 class FrozenClock:

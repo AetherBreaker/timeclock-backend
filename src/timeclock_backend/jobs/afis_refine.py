@@ -63,6 +63,12 @@ _SCANS: Final = """
     AND p.employee_id = CASE WHEN s.decided_by = 'sourceafis' THEN s.afis_best_employee_id ELSE s.best_employee_id END
     AND NOT EXISTS (SELECT FROM punch_corrections c WHERE c.punch_id = s.punch_id)
 """
+# The active scan-built versions' images: candidates again, so a good version isn't lost as its scans age out.
+_KEPT: Final = """
+  SELECT p.fingerprint_id, i.scan_id AS id, i.image, i.width, i.height, s.at FROM afis_print_images i
+  JOIN afis_prints p ON p.id = i.afis_print_id JOIN fingerprint_scans s ON s.id = i.scan_id
+  WHERE p.active AND p.source = 'scans'
+"""
 # The image is the scan's own, or, once pruned, the copy the replaced version holds.
 _COPY_IMAGE: Final = """
   INSERT INTO afis_print_images (afis_print_id, position, image, width, height, scan_id)
@@ -143,36 +149,33 @@ async def refine(db: Database, run_id: int) -> dict[str, object]:  # noqa: C901,
     held = {r["fingerprint_id"] for r in await (await conn.execute("SELECT fingerprint_id FROM afis_holds")).fetchall()}
     screening: list[tuple[UUID, int, Template]] = []
     qualifying: defaultdict[UUID, list[Candidate]] = defaultdict(list)
-    # The active scan-built versions' images: candidates again, so a good version isn't lost as its scans age out.
     kept: defaultdict[UUID, list[Candidate]] = defaultdict(list)
     kept_ids: defaultdict[UUID, set[UUID]] = defaultdict(set)
+    # Server-side cursors stream the scans and the kept images, keeping only templates, so pixels never pile up in memory.
     with ThreadPoolExecutor() as pool:
-      # A server-side cursor streams the scans, keeping only templates, so pixels never pile up in memory.
-      async with conn.transaction(), conn.cursor(name="afis_refine_scans") as cursor:
-        await cursor.execute(_SCANS, (settings.afis_refine_wait_days,))
-        while rows := await cursor.fetchmany(_BATCH):
-          for row, template in zip(rows, await asyncio.to_thread(list, pool.map(_extract, rows)), strict=True):
-            if template is not None:
-              screening.append((row["id"], row["employee_id"], template))
-              if row["candidate"]:
-                qualifying[row["fingerprint_id"]].append(Candidate(row["id"], row["at"], template))
-      kept_rows = await (
-        await conn.execute(
-          "SELECT p.fingerprint_id, i.scan_id, i.image, i.width, i.height, s.at FROM afis_print_images i "
-          "JOIN afis_prints p ON p.id = i.afis_print_id JOIN fingerprint_scans s ON s.id = i.scan_id "
-          "WHERE p.active AND p.source = 'scans'"
-        )
-      ).fetchall()
-      for row, template in zip(kept_rows, await asyncio.to_thread(list, pool.map(_extract, kept_rows)), strict=True):
-        kept_ids[row["fingerprint_id"]].add(row["scan_id"])
-        if template is not None:
-          kept[row["fingerprint_id"]].append(Candidate(row["scan_id"], row["at"], template))
+      async with conn.transaction():
+        async with conn.cursor(name="afis_refine_scans") as cursor:
+          await cursor.execute(_SCANS, (settings.afis_refine_wait_days,))
+          while rows := await cursor.fetchmany(_BATCH):
+            for row, template in zip(rows, await asyncio.to_thread(list, pool.map(_extract, rows)), strict=True):
+              if template is not None:
+                screening.append((row["id"], row["employee_id"], template))
+                if row["candidate"]:
+                  qualifying[row["fingerprint_id"]].append(Candidate(row["id"], row["at"], template))
+        async with conn.cursor(name="afis_refine_kept") as cursor:
+          await cursor.execute(_KEPT)
+          while rows := await cursor.fetchmany(_BATCH):
+            for row, template in zip(rows, await asyncio.to_thread(list, pool.map(_extract, rows)), strict=True):
+              kept_ids[row["fingerprint_id"]].add(row["id"])
+              if template is not None:
+                kept[row["fingerprint_id"]].append(Candidate(row["id"], row["at"], template))
 
-    built: list[str] = []
-    rejected: list[dict[str, object]] = []
+    # Every finger's candidate version first, so screening is one pass over the scans for all of them.
     tally = dict.fromkeys(("unchanged", "too_few", "held", "gone", "pruned"), 0)
+    versions: dict[UUID, tuple[int, list[Template]]] = {}
+    chosen_ids: dict[UUID, list[UUID]] = {}
     for fingerprint in fingerprints:
-      fingerprint_id, employee_id = fingerprint["id"], fingerprint["employee_id"]
+      fingerprint_id = fingerprint["id"]
       if fingerprint_id in held:
         tally["held"] += 1
         continue
@@ -183,13 +186,18 @@ async def refine(db: Database, run_id: int) -> dict[str, object]:  # noqa: C901,
         continue
       chosen = pick(await asyncio.to_thread(agreement, [c.template for c in candidates]), settings.afis_refine_scans)
       assert chosen is not None  # there are enough candidates
-      chosen_ids = [candidates[i].scan_id for i in chosen]
-      if set(chosen_ids) == kept_ids[fingerprint_id]:
+      ids = [candidates[i].scan_id for i in chosen]
+      if set(ids) == kept_ids[fingerprint_id]:
         tally["unchanged"] += 1
         continue
-      version = [candidates[i].template for i in chosen]
-      others = [s for s in screening if s[1] != employee_id]
-      if hit := await asyncio.to_thread(screen, version, others, settings.afis_refine_screen_bar):
+      versions[fingerprint_id] = (fingerprint["employee_id"], [candidates[i].template for i in chosen])
+      chosen_ids[fingerprint_id] = ids
+
+    hits = await asyncio.to_thread(screen, versions, screening, settings.afis_refine_screen_bar)
+    built: list[str] = []
+    rejected: list[dict[str, object]] = []
+    for fingerprint_id, (employee_id, version) in versions.items():
+      if hit := hits.get(fingerprint_id):
         scan_id, other_employee_id, score = hit
         rejected.append(
           {
@@ -201,7 +209,7 @@ async def refine(db: Database, run_id: int) -> dict[str, object]:  # noqa: C901,
           }
         )
         continue
-      outcome = await write_version(conn, fingerprint_id, chosen_ids, [t.to_bytes() for t in version])
+      outcome = await write_version(conn, fingerprint_id, chosen_ids[fingerprint_id], [t.to_bytes() for t in version])
       if outcome == "built":
         built.append(str(fingerprint_id))
       else:

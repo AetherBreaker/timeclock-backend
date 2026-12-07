@@ -11,7 +11,7 @@ from timeclock_afis import Matcher, Template
 
 if TYPE_CHECKING:
   # Standard library imports
-  from collections.abc import Iterable, Sequence
+  from collections.abc import Iterable, Mapping, Sequence
   from uuid import UUID
   from zoneinfo import ZoneInfo
 
@@ -67,12 +67,22 @@ def pick(agreement: Sequence[Sequence[float]], count: int) -> list[int] | None:
   return chosen
 
 
-def screen(version: Sequence[Template], others: Iterable[tuple[UUID, int, Template]], bar: float) -> tuple[UUID, int, float] | None:
-  """The highest-scoring other-person scan at or above `bar` against any template of `version`, as (scan_id, employee_id, score)."""
-  matchers = [(scan_id, employee_id, Matcher(template)) for scan_id, employee_id, template in others]
-  best: tuple[UUID, int, float] | None = None
-  for scan_id, employee_id, matcher in matchers:
-    score = max(matcher.match(t) for t in version)
-    if score >= bar and (best is None or score > best[2]):
-      best = (scan_id, employee_id, score)
-  return best
+def screen(
+  versions: Mapping[UUID, tuple[int, Sequence[Template]]], scans: Iterable[tuple[UUID, int, Template]], bar: float
+) -> dict[UUID, tuple[UUID, int, float]]:
+  """Per version (keyed by fingerprint, with its employee), the highest-scoring other employee's scan at or above `bar`.
+
+  A hit is (scan_id, employee_id, score), the score the best over the version's templates; versions without one are absent.
+  The scan is the probe. One Matcher at a time, built once per scan: its size grows with the square of its minutiae, so
+  holding every scan's costs gigabytes, and building them per version multiplies the builds by the fingers.
+  """
+  hits: dict[UUID, tuple[UUID, int, float]] = {}
+  for scan_id, employee_id, template in scans:
+    matcher = Matcher(template)
+    for key, (owner, version) in versions.items():
+      if owner != employee_id:
+        score = max(matcher.match(t) for t in version)
+        if score >= bar and (key not in hits or score > hits[key][2]):
+          hits[key] = (scan_id, employee_id, score)
+    del matcher
+  return hits

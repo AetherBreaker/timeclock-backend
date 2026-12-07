@@ -4,14 +4,20 @@
 import gzip
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 # Third party imports
-from timeclock_afis import Template
+from timeclock_afis import Matcher, Template
 
 # First party imports
+from timeclock_backend import afis_refine
 from timeclock_backend.afis_refine import SCAN_DPI, Candidate, agreement, pick, screen, week_pool
+
+if TYPE_CHECKING:
+  # Third party imports
+  import pytest
 
 FIXTURES = Path(__file__).parent / "fixtures" / "afis"
 BAR = 40
@@ -72,10 +78,37 @@ def test_agreement_is_symmetric_with_a_zero_diagonal() -> None:
 
 
 def test_screen_flags_a_version_that_scores_on_someone_else() -> None:
-  version = [load("ridges-2a")]
-  same, other_id = uuid4(), uuid4()
-  hit = screen(version, [(uuid4(), 8, load("ridges-0a")), (same, 7, load("ridges-2a"))], BAR)
-  assert hit is not None
-  assert hit[:2] == (same, 7)
-  assert hit[2] >= BAR
-  assert screen(version, [(other_id, 7, load("ridges-0a"))], BAR) is None
+  flagged, clean, own, lookalike = uuid4(), uuid4(), uuid4(), uuid4()
+  versions = {flagged: (1, [load("ridges-2a")]), clean: (2, [load("ridges-0a")]), own: (7, [load("ridges-2a")])}
+  hits = screen(versions, [(uuid4(), 8, load("ridges-0a")), (lookalike, 7, load("ridges-2a"))], BAR)
+  assert set(hits) == {flagged}  # `own` is employee 7's, like the lookalike, so it isn't screened against it
+  assert hits[flagged][:2] == (lookalike, 7)
+  assert hits[flagged][2] >= BAR
+
+
+class Counted:
+  """A Matcher that tracks how many are built and how many are alive at once."""
+
+  built = alive = peak = 0
+
+  def __init__(self, template: Template) -> None:
+    self.inner = Matcher(template)
+    Counted.built += 1
+    Counted.alive += 1
+    Counted.peak = max(Counted.peak, Counted.alive)
+
+  def __del__(self) -> None:
+    Counted.alive -= 1
+
+  def match(self, candidate: Template) -> float:
+    return self.inner.match(candidate)
+
+
+def test_screen_builds_one_matcher_per_scan_and_holds_one_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
+  monkeypatch.setattr(afis_refine, "Matcher", Counted)
+  Counted.built = Counted.alive = Counted.peak = 0
+  versions = {uuid4(): (employee, [load("ridges-0a"), load("ridges-0b")]) for employee in (1, 1, 2)}
+  others = [(uuid4(), employee, load(name)) for employee, name in ((3, "ridges-1a"), (1, "ridges-2a"), (2, "ridges-1a"))]
+  screen(versions, others, BAR)
+  assert Counted.built == len(others)
+  assert Counted.peak == 1
