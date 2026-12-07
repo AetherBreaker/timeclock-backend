@@ -395,6 +395,79 @@ async def test_screening_builds_one_matcher_per_scan(migrated: Database, monkeyp
   assert len(built) == 15 + 15  # agreement's 3 x 5, then the 15 scans once each
 
 
+class Boom(BaseException):
+  """Stands in for pyo3's PanicException, a BaseException."""
+
+
+async def test_an_unreadable_image_skips_only_that_scan(migrated: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+  real = afis_refine.Template
+  calls = count()
+
+  class Flaky:
+    @staticmethod
+    def from_image(*args: Any) -> Any:
+      if next(calls) == 0:
+        raise Boom
+      return real.from_image(*args)
+
+  monkeypatch.setattr(afis_refine, "Template", Flaky)
+  e = await add_employee(migrated)
+  f = await add_fingerprint(migrated, e)
+  await add_scans(migrated, e, f, [*FIVE, "ridges-0b"])
+  row = await run(migrated)
+  assert row["status"] == "done"
+  assert row["results"]["scans"] == 5  # noqa: PLR2004
+  assert row["results"]["built"] == [str(f)]
+
+
+async def test_a_failed_pick_skips_only_that_finger(migrated: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+  real = afis_refine.agreement
+  calls = count()
+
+  def flaky(templates: Any) -> Any:
+    if next(calls) == 0:
+      raise Boom
+    return real(templates)
+
+  monkeypatch.setattr(afis_refine, "agreement", flaky)
+  e = await add_employee(migrated)
+  f, g = await add_fingerprint(migrated, e), await add_fingerprint(migrated, e, "left_index")
+  await add_scans(migrated, e, f, FIVE)
+  await add_scans(migrated, e, g, FIVE, first_day=14)
+  row = await run(migrated)
+  assert row["status"] == "done"
+  assert row["results"]["failed"] == 1
+  assert len(row["results"]["built"]) == 1
+
+
+async def test_a_failed_screen_leaves_that_candidate_unwritten(migrated: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+  """Matching a scan against one candidate fails: that candidate is never written unscreened; the other is built."""
+  real = afis_refine_core.Matcher
+  e, other = await add_employee(migrated), await add_employee(migrated)
+  f, g = await add_fingerprint(migrated, e), await add_fingerprint(migrated, other)
+  await add_scans(migrated, e, f, ["ridges-0a", "ridges-0b"] * 2 + ["ridges-0a"])
+  await add_scans(migrated, other, g, ["ridges-2a"] * 5)
+  target = afis_refine.Template.from_image(pixels("ridges-2a"), WIDTH, HEIGHT, afis_refine.SCAN_DPI).to_bytes()
+
+  class Flaky:
+    def __init__(self, template: Any) -> None:
+      self.probe = template.to_bytes()
+      self.inner = real(template)
+
+    def match(self, candidate: Any) -> float:
+      if candidate.to_bytes() == target != self.probe:  # g's candidate against e's scans; never agreement's own 2a pairs
+        raise Boom
+      return self.inner.match(candidate)
+
+  monkeypatch.setattr(afis_refine_core, "Matcher", Flaky)
+  row = await run(migrated)
+  assert row["status"] == "done"
+  assert row["results"]["failed"] == 1
+  assert row["results"]["built"] == [str(f)]
+  assert row["results"]["rejected"] == []
+  assert await versions(migrated, g) == []
+
+
 class FrozenClock:
   """The runner's clock, stopped: a scheduled wait never ends, so its next time stays readable."""
 
