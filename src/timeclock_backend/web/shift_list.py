@@ -78,7 +78,7 @@ async def draw_shift_list(  # noqa: C901, PLR0915 - one page: its state, its rea
   group = int(v) if (v := query.get("group", "")).isdigit() else None
   role = v if (v := query.get("role")) in set(EmployeeRole) else None
   line = v if (v := query.get("hours")) in {"warning", "over"} else None  # the Hours filter: the line to reach; None is All
-  salaried = query.get("salaried") == "1"  # Include salaried, which only matters while `hours` is set
+  salaried = line is not None and query.get("salaried") == "1"  # Include salaried: only while `hours` is set
   attention = query.get("attention") or None
   # The last read: (context, punches by employee, the week's Monday, its bounds, the read's now); None until one works.
   data: tuple[Context, dict[int, list[PagePunch]], date, datetime, datetime, datetime] | None = None
@@ -93,10 +93,10 @@ async def draw_shift_list(  # noqa: C901, PLR0915 - one page: its state, its rea
       "group": group,
       "role": role,
       "hours": line,
-      "salaried": salaried or None,
+      "salaried": "1" if (line is not None and salaried) else None,
       "attention": attention,
     }
-    present = {k: "1" if v is True else str(v) for k, v in params.items() if v is not None}
+    present = {k: str(v) for k, v in params.items() if v is not None}
     return f"/?{urlencode(present)}" if present else "/"
 
   async def reread(*, touch: bool) -> None:
@@ -128,7 +128,7 @@ async def draw_shift_list(  # noqa: C901, PLR0915 - one page: its state, its rea
     await rows.refresh()  # awaited: an unawaited one runs later, so the first read's would redraw the first drawing
 
   def fit_filters(ctx: Context) -> None:
-    """Give the Employee and Group filters `ctx`'s options, Employee only the people of the chosen group and role.
+    """Give the Employee, Group and Hours filters `ctx`'s options, Employee only the people of the chosen group and role.
 
     A group or employee in the address that's gone since, or an employee outside the group or role, is dropped: the
     list shows the rest rather than nothing. A dropped employee's select fires `choose`, which writes the address.
@@ -141,19 +141,17 @@ async def draw_shift_list(  # noqa: C901, PLR0915 - one page: its state, its rea
       if (group is None or p.group_id == group) and (role is None or p.role == role)
     ]
     employee = employee if any(p.id == employee for p in people) else None
-    options: list[tuple[ui.select, dict[Any, str], Any]] = [
-      (employee_select, {None: "All employees", **{p.id: f"{p.name} · ID {p.username}" for p in people}}, employee),
-      (group_select, {None: "All groups", **dict(sorted(ctx.groups.items(), key=lambda g: g[1].casefold()))}, group),
-    ]
     limit = timedelta(seconds=int(ctx.settings.weekly_hours_alert * 3600))
     warning = limit - timedelta(minutes=ctx.settings.overtime_warning_minutes)
-    options.append(
+    options: list[tuple[ui.select, dict[Any, str], int | str | None]] = [
+      (employee_select, {None: "All employees", **{p.id: f"{p.name} · ID {p.username}" for p in people}}, employee),
+      (group_select, {None: "All groups", **dict(sorted(ctx.groups.items(), key=lambda g: g[1].casefold()))}, group),
       (
         hours_select,
         {None: "All hours", "warning": f"At or past the warning ({text.hm(warning)})", "over": f"At or over {text.hm(limit)}"},
         line,
-      )
-    )
+      ),
+    ]
     for select, wanted, value in options:
       if select.options != wanted:
         select.set_options(wanted, value=value)
@@ -177,6 +175,8 @@ async def draw_shift_list(  # noqa: C901, PLR0915 - one page: its state, its rea
       case "hours":
         line = e.value
         salaried_switch.set_visibility(line is not None)
+        if line is None:  # All forgets Include salaried; a later line starts with it off
+          salaried_switch.set_value(False)
       case "salaried":
         salaried = e.value
       case _:
@@ -211,7 +211,6 @@ async def draw_shift_list(  # noqa: C901, PLR0915 - one page: its state, its rea
     attention = None
     for select in (hours_select, role_select, group_select, employee_select):  # one that changes fires `choose`
       select.set_value(None)
-    salaried_switch.set_value(False)
     ui.navigate.history.replace(address())
     rows.refresh()
 
@@ -302,6 +301,8 @@ async def draw_shift_list(  # noqa: C901, PLR0915 - one page: its state, its rea
       tz = ctx.tz
       # Each shown employee's entries meeting the week (one starting in it, or one running into it): its flags, its
       # attention keys, its over breaks' day count (`over_breaks`; 0 for none), and its `flagged_breaks`.
+      limit = timedelta(seconds=int(ctx.settings.weekly_hours_alert * 3600))
+      warning = limit - timedelta(minutes=ctx.settings.overtime_warning_minutes)
       shown: list[tuple[Person, list[PagePunch], list[tuple[Entry, tuple[Flag, ...], set[str], int, list[FlaggedBreak]]]]] = []
       for employee_id, theirs in punches.items():
         person = ctx.people[employee_id]
@@ -312,10 +313,10 @@ async def draw_shift_list(  # noqa: C901, PLR0915 - one page: its state, its rea
         if line is not None:
           # Their paid total against the chosen line, as the card shows it; salaried (overtime emails to managers off)
           # only when asked for.
-          limit = timedelta(seconds=int(ctx.settings.weekly_hours_alert * 3600))
-          floor = limit if line == "over" else limit - timedelta(minutes=ctx.settings.overtime_warning_minutes)
           paid = week_hours(theirs, settings=ctx.settings, tz=tz, week=(start, end), now=at)
-          if paid.worked + paid.paid_break < floor or not (salaried or person.overtime_emails_to_managers):
+          if paid.worked + paid.paid_break < (limit if line == "over" else warning) or not (
+            salaried or person.overtime_emails_to_managers
+          ):
             continue
         found = []
         every = entries(theirs, as_of=at)

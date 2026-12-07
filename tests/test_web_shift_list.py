@@ -17,6 +17,7 @@ if TYPE_CHECKING:
   from uuid import UUID
 
   # Third party imports
+  import pytest
   from page_sim import DbPage, PageUnderTest
 
 NY = ZoneInfo("America/New_York")
@@ -672,3 +673,54 @@ async def test_the_hours_filter_opens_from_the_address(db_page: DbPage) -> None:
   [select] = db_page.user.find(marker="filter-hours").elements
   assert isinstance(select, ui.select)
   assert select.value is None
+
+
+async def test_all_hours_forgets_include_salaried_and_the_address_follows(db_page: DbPage, monkeypatch: pytest.MonkeyPatch) -> None:
+  ann, bob = db_page.db.employees
+  _week(db_page, ann, 41 * 60)
+  _week(db_page, bob, 41 * 60)
+  _salaried(db_page, bob)
+  addresses: list[str] = []
+  monkeypatch.setattr(ui.navigate.history, "replace", addresses.append)
+  await db_page.user.open("/")
+  _set(db_page, "filter-hours", "over")
+  [switch] = db_page.user.find(marker="include-salaried").elements
+  assert isinstance(switch, ui.switch)
+  assert addresses[-1] == "/?hours=over"
+  _switch(db_page, value=True)
+  assert addresses[-1] == "/?hours=over&salaried=1"
+  _set(db_page, "filter-hours", None)
+  assert addresses[-1] == "/"
+  assert not switch.value
+  _set(db_page, "filter-hours", "over")
+  assert not switch.value
+  assert addresses[-1] == "/?hours=over"
+  await db_page.user.should_not_see(marker=f"employee-{bob}")
+
+
+async def test_a_total_exactly_on_a_line_is_at_it(db_page: DbPage) -> None:
+  ann = db_page.db.employees[0]
+  _week(db_page, ann, 39 * 60 + 30)  # the default warning line
+  await db_page.user.open("/?hours=warning")
+  await db_page.user.should_see(marker=f"employee-{ann}")
+  await db_page.user.open("/?hours=over")
+  await db_page.user.should_see("No shifts this week.")
+  _shift(db_page, ann, 5, "05:00", "05:30")  # 40:00, the limit
+  await db_page.user.open("/?hours=over")
+  await db_page.user.should_see(marker=f"employee-{ann}")
+
+
+async def test_hours_alone_enables_clear_filters(db_page: DbPage) -> None:
+  ann, bob = db_page.db.employees
+  _week(db_page, ann, 41 * 60)
+  _week(db_page, bob, 30 * 60)
+  await db_page.user.open("/?hours=over")
+  [button] = db_page.user.find(marker="clear-filters").elements
+  assert isinstance(button, ui.button)
+  assert button.enabled
+  db_page.user.find(marker="clear-filters").click()
+  await db_page.user.should_see(marker=f"employee-{bob}")
+  [select] = db_page.user.find(marker="filter-hours").elements
+  assert isinstance(select, ui.select)
+  assert select.value is None
+  assert not button.enabled
