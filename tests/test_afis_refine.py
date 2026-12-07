@@ -333,7 +333,7 @@ async def test_a_version_keeps_its_images_after_the_scans_are_cleared(migrated: 
 
 async def test_write_version_skips_a_deleted_fingerprint(migrated: Database) -> None:
   async with await connect(migrated.name, autocommit=True) as conn:
-    assert not await write_version(conn, uuid4(), [uuid4()], [b"template"])
+    assert await write_version(conn, uuid4(), [uuid4()], [b"template"]) == "gone"
   assert await query(migrated, "SELECT id FROM afis_prints") == []
   assert await changes(migrated) == []
 
@@ -344,9 +344,33 @@ async def test_write_version_skips_a_finger_held_since_loading(migrated: Databas
   scan = await add_scan(migrated, e, f)
   await query(migrated, "INSERT INTO afis_holds (fingerprint_id) VALUES (%s)", (f,))
   async with await connect(migrated.name, autocommit=True) as conn:
-    assert not await write_version(conn, f, [scan], [b"template"])
+    assert await write_version(conn, f, [scan], [b"template"]) == "held"
   assert await versions(migrated, f) == []
   assert await changes(migrated) == []
+
+
+async def test_a_pruned_image_skips_only_that_finger(migrated: Database, monkeypatch: pytest.MonkeyPatch) -> None:
+  """A chosen scan's image pruned between loading and writing skips its finger; the run finishes and builds the rest."""
+  e = await add_employee(migrated)
+  f = await add_fingerprint(migrated, e)
+  g = await add_fingerprint(migrated, e, "left_index")
+  await add_scans(migrated, e, f, ["ridges-0a", "ridges-0b", "ridges-1a", "ridges-2a", "ridges-0a"])
+  g_scans = await add_scans(migrated, e, g, ["ridges-0a", "ridges-0b", "ridges-1a", "ridges-2a", "ridges-0a"], first_day=14)
+  write = afis_refine.write_version
+
+  async def prune_first(conn: Any, fingerprint_id: UUID, chosen: Any, templates: Any) -> str:
+    if fingerprint_id == g:
+      await query(migrated, "UPDATE fingerprint_scans SET image = NULL WHERE id = %s", (g_scans[0],))
+    return await write(conn, fingerprint_id, chosen, templates)
+
+  monkeypatch.setattr(afis_refine, "write_version", prune_first)
+  row = await run(migrated)
+  assert row["status"] == "done"
+  assert row["results"]["built"] == [str(f)]
+  assert row["results"]["pruned"] == 1
+  assert len(await versions(migrated, f)) == 1
+  assert await versions(migrated, g) == []
+  assert await changes(migrated) == ["rebuild"]
 
 
 class FrozenClock:

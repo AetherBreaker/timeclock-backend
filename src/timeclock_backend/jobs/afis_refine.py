@@ -13,7 +13,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Final, override
+from typing import TYPE_CHECKING, Any, Final, Literal, override
 from uuid import UUID, uuid4
 
 # Third party imports
@@ -85,25 +85,25 @@ def _extract(row: Mapping[str, Any]) -> Template | None:
 
 async def write_version(
   conn: psycopg.AsyncConnection[DictRow], fingerprint_id: UUID, chosen: Sequence[UUID], templates: Sequence[bytes]
-) -> bool:
-  """Make `chosen`'s templates the finger's active version in one transaction; False if the print is gone or held since loading.
+) -> Literal["built", "gone", "held", "pruned"]:
+  """Make `chosen`'s templates the finger's active version in one transaction, and say how it went.
 
   The replaced version becomes the previous one and any older one is deleted with its images. Images go in pick order.
-
-  Raises:
-    LookupError: A chosen scan's image was pruned mid-run and no version holds a copy; nothing is written.
+  Nothing is written when the print was deleted (`gone`) or held since loading, or when a chosen scan's image was pruned
+  mid-run with no version holding a copy (`pruned`: the next run picks again from what is left).
   """
-  async with conn.transaction():
+  outcome: Literal["built", "pruned"] = "pruned"  # stays so only when the Rollback below ends the block
+  async with conn.transaction() as tx:
     # NO KEY UPDATE: excludes a concurrent delete of the print (FOR UPDATE) without blocking afis_undo's hold insert (its
     # foreign key check takes KEY SHARE). Undo locks the versions first, so FOR UPDATE here could deadlock with it.
     present = await conn.execute("SELECT 1 FROM fingerprints WHERE id = %s FOR NO KEY UPDATE", (fingerprint_id,))
     if await present.fetchone() is None:
-      return False
+      return "gone"
     # Waits out an undo in flight, so the hold check after it sees that undo's hold.
     await conn.execute("SELECT 1 FROM afis_prints WHERE fingerprint_id = %s FOR UPDATE", (fingerprint_id,))
     held = await conn.execute("SELECT 1 FROM afis_holds WHERE fingerprint_id = %s", (fingerprint_id,))
     if await held.fetchone() is not None:
-      return False
+      return "held"
     await conn.execute("DELETE FROM afis_prints WHERE fingerprint_id = %s AND NOT active", (fingerprint_id,))
     # Before the insert: the one-active unique index is checked row by row.
     await conn.execute("UPDATE afis_prints SET active = false WHERE fingerprint_id = %s AND active", (fingerprint_id,))
@@ -118,17 +118,18 @@ async def write_version(
         _COPY_IMAGE, {"version": version_id, "position": position, "scan": scan_id, "fingerprint": fingerprint_id}
       )
       if copied.rowcount != 1:
-        msg = f"scan {scan_id}'s image was cleared during the run"
-        raise LookupError(msg)
+        LOGGER.warning("scan %s's image was pruned mid-run; fingerprint %s not rebuilt", scan_id, fingerprint_id)
+        raise psycopg.Rollback(tx)  # caught by `tx` itself, which rolls the finger back
     await conn.execute(
       "INSERT INTO fingerprint_changes (id, employee_id, finger, action, at, instance_id) "
       "SELECT %s, employee_id, finger, 'rebuild', now(), 'backend' FROM fingerprints WHERE id = %s",
       (uuid4(), fingerprint_id),
     )
-  return True
+    outcome = "built"
+  return outcome
 
 
-async def refine(db: Database, run_id: int) -> dict[str, object]:  # noqa: C901, PLR0915  # one pass: load, then per finger
+async def refine(db: Database, run_id: int) -> dict[str, object]:  # noqa: C901, PLR0912, PLR0915  # one pass: load, then per finger
   """One whole run over `db`'s fingers; returns its results for `afis_refine_runs.results`.
 
   CPU work (extraction, agreement, screening) runs in threads, so the relay's event loop never blocks.
@@ -169,7 +170,7 @@ async def refine(db: Database, run_id: int) -> dict[str, object]:  # noqa: C901,
 
     built: list[str] = []
     rejected: list[dict[str, object]] = []
-    tally = dict.fromkeys(("unchanged", "too_few", "held", "gone"), 0)
+    tally = dict.fromkeys(("unchanged", "too_few", "held", "gone", "pruned"), 0)
     for fingerprint in fingerprints:
       fingerprint_id, employee_id = fingerprint["id"], fingerprint["employee_id"]
       if fingerprint_id in held:
@@ -200,11 +201,11 @@ async def refine(db: Database, run_id: int) -> dict[str, object]:  # noqa: C901,
           }
         )
         continue
-      if await write_version(conn, fingerprint_id, chosen_ids, [t.to_bytes() for t in version]):
+      outcome = await write_version(conn, fingerprint_id, chosen_ids, [t.to_bytes() for t in version])
+      if outcome == "built":
         built.append(str(fingerprint_id))
-        continue
-      gone = await (await conn.execute("SELECT 1 FROM fingerprints WHERE id = %s", (fingerprint_id,))).fetchone() is None
-      tally["gone" if gone else "held"] += 1
+      else:
+        tally[outcome] += 1
   results: dict[str, object] = {
     "scans": len(screening),
     "built": built,
