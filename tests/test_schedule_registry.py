@@ -17,3 +17,9 @@ def test_registry_holds_the_overtime_entry() -> None:
   assert entry.schedule is None
   assert isinstance(entry.job, OvertimeEmailsJob)
   assert entry.job.db.production
+
+
+def test_registry_holds_the_afis_refine_entries() -> None:
+  names = {e.name for e in DYNAMIC}
+  for db in DATABASES:
+    assert {f"afis_refine:{db.name}", f"afis_refine_weekly:{db.name}"} <= names
