@@ -1,6 +1,7 @@
 """SourceAFIS print refinement, database-free core: week pooling, agreement, the greedy pick and the screening check."""
 
 # Standard library imports
+import logging
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
   from uuid import UUID
   from zoneinfo import ZoneInfo
 
+LOGGER: Final = logging.getLogger(__name__)
 SCAN_DPI: Final = 512.0
 WEEK_CAP: Final = 6
 
@@ -69,20 +71,38 @@ def pick(agreement: Sequence[Sequence[float]], count: int) -> list[int] | None:
 
 def screen(
   versions: Mapping[UUID, tuple[int, Sequence[Template]]], scans: Iterable[tuple[UUID, int, Template]], bar: float
-) -> dict[UUID, tuple[UUID, int, float]]:
+) -> tuple[dict[UUID, tuple[UUID, int, float]], set[UUID]]:
   """Per version (keyed by fingerprint, with its employee), the highest-scoring other employee's scan at or above `bar`.
 
-  A hit is (scan_id, employee_id, score), the score the best over the version's templates; versions without one are absent.
-  The scan is the probe. One Matcher at a time, built once per scan: its size grows with the square of its minutiae, so
-  holding every scan's costs gigabytes, and building them per version multiplies the builds by the fingers.
+  Returns the hits, as (scan_id, employee_id, score) with the score the best over the version's templates, and the versions
+  whose screening failed: those go unscreened, so they mustn't be written whatever their hits. The scan is the probe.
+  One Matcher at a time, built once per scan: its size grows with the square of its minutiae, so holding every scan's costs
+  gigabytes, and building them per version multiplies the builds by the fingers.
   """
   hits: dict[UUID, tuple[UUID, int, float]] = {}
+  failed: set[UUID] = set()
   for scan_id, employee_id, template in scans:
-    matcher = Matcher(template)
+    # Caught as BaseException (pyo3's PanicException is one), so one bad scan or version can't fail the whole run.
+    try:
+      matcher = Matcher(template)
+    except KeyboardInterrupt, SystemExit:
+      raise
+    except BaseException:
+      LOGGER.exception("scan %s can't make a SourceAFIS Matcher; the versions it screens fail", scan_id)
+      failed.update(key for key, (owner, _) in versions.items() if owner != employee_id)
+      continue
     for key, (owner, version) in versions.items():
-      if owner != employee_id:
+      if owner == employee_id or key in failed:
+        continue
+      try:
         score = max(matcher.match(t) for t in version)
-        if score >= bar and (key not in hits or score > hits[key][2]):
-          hits[key] = (scan_id, employee_id, score)
+      except KeyboardInterrupt, SystemExit:
+        raise
+      except BaseException:
+        LOGGER.exception("screening fingerprint %s's version against scan %s failed", key, scan_id)
+        failed.add(key)
+        continue
+      if score >= bar and (key not in hits or score > hits[key][2]):
+        hits[key] = (scan_id, employee_id, score)
     del matcher
-  return hits
+  return hits, failed

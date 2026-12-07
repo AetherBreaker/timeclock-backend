@@ -80,7 +80,8 @@ def test_agreement_is_symmetric_with_a_zero_diagonal() -> None:
 def test_screen_flags_a_version_that_scores_on_someone_else() -> None:
   flagged, clean, own, lookalike = uuid4(), uuid4(), uuid4(), uuid4()
   versions = {flagged: (1, [load("ridges-2a")]), clean: (2, [load("ridges-0a")]), own: (7, [load("ridges-2a")])}
-  hits = screen(versions, [(uuid4(), 8, load("ridges-0a")), (lookalike, 7, load("ridges-2a"))], BAR)
+  hits, failed = screen(versions, [(uuid4(), 8, load("ridges-0a")), (lookalike, 7, load("ridges-2a"))], BAR)
+  assert failed == set()
   assert set(hits) == {flagged}  # `own` is employee 7's, like the lookalike, so it isn't screened against it
   assert hits[flagged][:2] == (lookalike, 7)
   assert hits[flagged][2] >= BAR
@@ -112,3 +113,35 @@ def test_screen_builds_one_matcher_per_scan_and_holds_one_at_a_time(monkeypatch:
   screen(versions, others, BAR)
   assert Counted.built == len(others)
   assert Counted.peak == 1
+
+
+class Boom(BaseException):
+  """Stands in for pyo3's PanicException, a BaseException."""
+
+
+def test_screen_fails_only_the_versions_a_failure_touches(monkeypatch: pytest.MonkeyPatch) -> None:
+  """A failed match fails that version; a Matcher that can't be built fails every version it should have screened."""
+  bad_scan, bad_candidate = load("ridges-2a").to_bytes(), load("ridges-1a").to_bytes()
+
+  class Flaky:
+    def __init__(self, template: Template) -> None:
+      if template.to_bytes() == bad_scan:
+        raise Boom
+      self.inner = Matcher(template)
+
+    def match(self, candidate: Template) -> float:
+      if candidate.to_bytes() == bad_candidate:
+        raise Boom
+      return self.inner.match(candidate)
+
+  monkeypatch.setattr(afis_refine, "Matcher", Flaky)
+  match_fails, build_fails, own = uuid4(), uuid4(), uuid4()
+  versions = {
+    match_fails: (1, [load("ridges-0a"), load("ridges-1a")]),
+    build_fails: (2, [load("ridges-0a")]),
+    own: (3, [load("ridges-0a")]),  # the bad scan is its own employee's, so it isn't screened against it
+  }
+  others = [(uuid4(), 4, load("ridges-0b")), (uuid4(), 3, load("ridges-2a"))]
+  hits, failed = screen(versions, others, 1000)
+  assert failed == {match_fails, build_fails}
+  assert hits == {}

@@ -82,10 +82,19 @@ _COPY_IMAGE: Final = """
 
 
 def _extract(row: Mapping[str, Any]) -> Template | None:
-  """The row's image as a template, or None for one SourceAFIS can't read."""
+  """The row's image as a template, or None for one SourceAFIS can't read.
+
+  Anything but an exit is caught (pyo3's PanicException is a BaseException): one bad stored image would otherwise fail
+  every run for as long as it is kept.
+  """
   try:
     return Template.from_image(row["image"], row["width"], row["height"], SCAN_DPI)
   except ValueError:
+    return None
+  except KeyboardInterrupt, SystemExit:
+    raise
+  except BaseException:  # logs ids, never the bytes
+    LOGGER.exception("scan %s's image can't make a SourceAFIS template (%dx%d)", row["id"], row["width"], row["height"])
     return None
 
 
@@ -171,7 +180,7 @@ async def refine(db: Database, run_id: int) -> dict[str, object]:  # noqa: C901,
                 kept[row["fingerprint_id"]].append(Candidate(row["id"], row["at"], template))
 
     # Every finger's candidate version first, so screening is one pass over the scans for all of them.
-    tally = dict.fromkeys(("unchanged", "too_few", "held", "gone", "pruned"), 0)
+    tally = dict.fromkeys(("unchanged", "too_few", "held", "failed", "gone", "pruned"), 0)
     versions: dict[UUID, tuple[int, list[Template]]] = {}
     chosen_ids: dict[UUID, list[UUID]] = {}
     for fingerprint in fingerprints:
@@ -184,7 +193,14 @@ async def refine(db: Database, run_id: int) -> dict[str, object]:  # noqa: C901,
       if len(candidates) < settings.afis_refine_scans:
         tally["too_few"] += 1
         continue
-      chosen = pick(await asyncio.to_thread(agreement, [c.template for c in candidates]), settings.afis_refine_scans)
+      try:
+        chosen = pick(await asyncio.to_thread(agreement, [c.template for c in candidates]), settings.afis_refine_scans)
+      except KeyboardInterrupt, SystemExit, asyncio.CancelledError:
+        raise
+      except BaseException:  # as in _extract: a panic on one finger's templates skips that finger
+        LOGGER.exception("choosing fingerprint %s's version failed", fingerprint_id)
+        tally["failed"] += 1
+        continue
       assert chosen is not None  # there are enough candidates
       ids = [candidates[i].scan_id for i in chosen]
       if set(ids) == kept_ids[fingerprint_id]:
@@ -193,10 +209,13 @@ async def refine(db: Database, run_id: int) -> dict[str, object]:  # noqa: C901,
       versions[fingerprint_id] = (fingerprint["employee_id"], [candidates[i].template for i in chosen])
       chosen_ids[fingerprint_id] = ids
 
-    hits = await asyncio.to_thread(screen, versions, screening, settings.afis_refine_screen_bar)
+    hits, failed = await asyncio.to_thread(screen, versions, screening, settings.afis_refine_screen_bar)
     built: list[str] = []
     rejected: list[dict[str, object]] = []
     for fingerprint_id, (employee_id, version) in versions.items():
+      if fingerprint_id in failed:
+        tally["failed"] += 1
+        continue
       if hit := hits.get(fingerprint_id):
         scan_id, other_employee_id, score = hit
         rejected.append(
