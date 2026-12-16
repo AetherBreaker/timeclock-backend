@@ -149,15 +149,24 @@ def test_screen_fails_only_the_versions_a_failure_touches(monkeypatch: pytest.Mo
   assert hits == {}
 
 
-def test_both_ways_takes_the_higher_direction() -> None:
-  probes = [load("ridges-0a"), load("ridges-2a")]
-  others = [load("ridges-0b"), load("ridges-1a"), load("ridges-0a")]
+def test_both_ways_takes_the_higher_direction(monkeypatch: pytest.MonkeyPatch) -> None:
+  """A stub scores by direction, so a one-way both_ways fails; each other's Matcher is built once, the probes' held."""
+  probes, others = [load("ridges-0a"), load("ridges-2a")], [load("ridges-0b"), load("ridges-1a")]
+  rank = {t.to_bytes(): r for t, r in zip((*probes, *others), (5, 1, 2, 7), strict=True)}
+  built: list[bytes] = []
+
+  class Directional:
+    def __init__(self, template: Template) -> None:
+      self.probe = template.to_bytes()
+      built.append(self.probe)
+
+    def match(self, candidate: Template) -> float:
+      return rank[self.probe] * 10.0 + rank[candidate.to_bytes()]
+
+  monkeypatch.setattr(afis_refine, "Matcher", Directional)
   matrix = both_ways(probes, others)
-  assert (len(matrix), {len(row) for row in matrix}) == (2, {3})
-  for i, probe in enumerate(probes):
-    for k, other in enumerate(others):
-      assert matrix[i][k] == max(Matcher(probe).match(other), Matcher(other).match(probe))
-  assert matrix[0][2] > 0  # a template scores on itself
+  assert matrix == [[52.0, 75.0], [21.0, 71.0]]  # the probe direction wins at [0][0], the other direction elsewhere
+  assert len(built) == len(probes) + len(others)
 
 
 def matrix_of(pairs: dict[tuple[int, int], float], size: int) -> list[list[float]]:
@@ -181,10 +190,11 @@ def test_choose_drops_the_least_agreeing() -> None:
 
 
 def test_choose_tie_goes_to_the_earlier_row() -> None:
-  # Rows 0 and 1 disagree identically, so the earlier goes first, and the pool left holds fewer than the count.
-  strong = {(i, j): 20.0 for i in range(2, 5) for j in range(i + 1, 5)}
-  chosen, dropped = choose(matrix_of({**strong, (0, 1): 9.0}, 5), 5, BARS)
-  assert (chosen, dropped) == (None, 1)
+  # Rows 0 and 1 are picked together and disagree identically; row 0 goes, so 5 (which agrees with 0) never enters.
+  pairs = {(i, j): 20.0 for i in range(2, 5) for j in range(i + 1, 5)}
+  pairs.update({(i, j): 5.0 for i in (0, 1) for j in (2, 3, 4)})
+  pairs.update({(0, 1): 5.0, (0, 5): 12.0, (1, 6): 12.0})
+  assert choose(matrix_of(pairs, 7), 5, BARS) == ([2, 3, 4, 1, 6], 1)
 
 
 def test_choose_too_few_after_drops() -> None:

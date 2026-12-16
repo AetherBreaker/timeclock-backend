@@ -236,7 +236,7 @@ async def refine(db: Database, run_id: int) -> dict[str, object]:  # noqa: C901,
         # Another person's finger: another employee's covered finger. A candidate with a counting pair to any is skipped.
         rivals = {f: found for f, found in covered.items() if found[1] != employee_id}
         flat = [t for f, found in rivals.items() for t in (*found[3], *window[f])]
-        if len(candidates) >= settings.afis_refine_scans and flat:
+        if flat:
           scores = await asyncio.to_thread(both_ways, [c.template for c in candidates], flat)
           resembling: set[int] = set()
           start = 0
