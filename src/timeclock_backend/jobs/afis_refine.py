@@ -29,6 +29,7 @@ from timeclock_schema.wire import NOTIFY_CHANNEL, Notification
 # First party imports
 from timeclock_backend.afis_refine import SCAN_DPI, Candidate, agreement, pick, screen, week_pool
 from timeclock_backend.databases import Database, connect
+from timeclock_backend.jobs.afis_scan_templates import _CONFIRMED  # pyright: ignore[reportPrivateUsage]  # the one copy of the rule
 from timeclock_backend.scheduling import Cron, Entry, JobBase
 from timeclock_backend.settings import SETTINGS
 
@@ -52,16 +53,11 @@ _CLAIM: Final = """
   WHERE id = (SELECT id FROM backend.afis_refine_runs WHERE status = 'pending' ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)
   RETURNING id
 """
-# Confirmed scans: the decision matched, the punch stands as made, for the employee the deciding matcher named. Each counts
-# for the print its deciding matcher picked; a null `decided_by` predates SourceAFIS, so the old matcher decided it.
-_SCANS: Final = """
-  SELECT s.id, s.at, s.image, s.image_width AS width, s.image_height AS height,
-         CASE WHEN s.decided_by = 'sourceafis' THEN s.afis_best_fingerprint_id ELSE s.best_fingerprint_id END AS fingerprint_id,
-         p.employee_id, s.at <= now() - make_interval(days => %s) AS candidate
-  FROM fingerprint_scans s JOIN punches p ON p.id = s.punch_id
-  WHERE s.result = 'matched' AND s.outcome = 'punched' AND s.image IS NOT NULL
-    AND p.employee_id = CASE WHEN s.decided_by = 'sourceafis' THEN s.afis_best_employee_id ELSE s.best_employee_id END
-    AND NOT EXISTS (SELECT FROM punch_corrections c WHERE c.punch_id = s.punch_id)
+# The confirmed scans (`_CONFIRMED`) with an image, each counted for the print its deciding matcher picked.
+_SCANS: Final = f"""
+  SELECT s.id, s.at, s.image, s.image_width AS width, s.image_height AS height, d.fingerprint_id, p.employee_id,
+         s.at <= now() - make_interval(days => %s) AS candidate
+  {_CONFIRMED} AND s.image IS NOT NULL
 """
 # The active scan-built versions' images: candidates again, so a good version isn't lost as its scans age out.
 _KEPT: Final = """

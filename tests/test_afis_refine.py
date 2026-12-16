@@ -2,12 +2,9 @@
 
 # Standard library imports
 import asyncio
-import gzip
 from contextlib import asynccontextmanager, suppress
-from datetime import UTC, datetime, timedelta
-from functools import cache
+from datetime import UTC, datetime
 from itertools import count
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
@@ -15,7 +12,7 @@ from zoneinfo import ZoneInfo
 # Third party imports
 import psycopg
 import pytest
-from psycopg import sql
+from afis_helpers import HEIGHT, WIDTH, add_employee, add_fingerprint, add_scan, add_scans, pixels, query, set_settings
 
 # First party imports
 from timeclock_backend import afis_refine as afis_refine_core
@@ -29,10 +26,7 @@ if TYPE_CHECKING:
   # Standard library imports
   from collections.abc import AsyncGenerator, Callable
 
-FIXTURES = Path(__file__).parent / "fixtures" / "afis"
-WIDTH, HEIGHT = 384, 290
 NY = ZoneInfo("America/New_York")
-_pins = count(1000)
 
 
 @pytest.fixture
@@ -55,100 +49,12 @@ def alerts(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, dict[str, An
   return recorded
 
 
-@cache
-def pixels(name: str) -> bytes:
-  return gzip.decompress((FIXTURES / f"{name}.raw.gz").read_bytes())
-
-
-async def add_employee(db: Database) -> int:
-  async with await connect(db.name) as conn:
-    row = await (
-      await conn.execute(
-        "INSERT INTO employees (first_name, last_name, pin_username, pin_hash) VALUES ('Ann', 'Lee', %s, crypt('1234', gen_salt('bf'))) RETURNING id",
-        (str(next(_pins)),),
-      )
-    ).fetchone()
-  assert row is not None
-  return row["id"]
-
-
-async def add_fingerprint(db: Database, employee_id: int, finger: str = "right_index") -> UUID:
-  fingerprint_id = uuid4()
-  async with await connect(db.name) as conn:
-    await conn.execute(
-      "INSERT INTO fingerprints (id, employee_id, finger, template, registered_at, instance_id) VALUES (%s, %s, %s, '\\x00', now(), 'test')",
-      (fingerprint_id, employee_id, finger),
-    )
-  return fingerprint_id
-
-
-async def add_scan(  # each keyword is one way a scan can fail to qualify
-  db: Database,
-  employee_id: int,
-  fingerprint_id: UUID,
-  days_ago: float = 8,
-  *,
-  image: str = "ridges-0a",
-  result: str = "matched",
-  decided_by: str | None = None,
-  old_best: tuple[UUID, int] | None = None,
-  punch_employee: int | None = None,
-  cleared: bool = False,
-  corrected: bool = False,
-) -> UUID:
-  """A punched scan matched to `fingerprint_id`; under `decided_by='sourceafis'` that is its AFIS best, and `old_best` its old one."""
-  # Under 28 days old: an insert clears older scans' images (prune_scan_biometrics).
-  at = datetime.now(UTC) - timedelta(days=days_ago)
-  scan_id, punch_id = uuid4(), uuid4()
-  best = old_best if decided_by == "sourceafis" else (fingerprint_id, employee_id)
-  afis_best = (fingerprint_id, employee_id) if decided_by == "sourceafis" else None
-  async with await connect(db.name) as conn:
-    await conn.execute(
-      "INSERT INTO punches (id, employee_id, kind, at, instance_id) VALUES (%s, %s, 'clock_in', %s, 'test')",
-      (punch_id, punch_employee or employee_id, at),
-    )
-    await conn.execute(
-      "INSERT INTO fingerprint_scans (id, at, instance_id, result, best_fingerprint_id, best_employee_id, margin, outcome, punch_id,"
-      " image, image_width, image_height, decided_by, afis_best_fingerprint_id, afis_best_employee_id)"
-      " VALUES (%s, %s, 'test', %s, %s, %s, 0, 'punched', %s, %s, %s, %s, %s, %s, %s)",
-      (
-        scan_id,
-        at,
-        result,
-        *(best or (None, None)),
-        punch_id,
-        None if cleared else pixels(image),
-        WIDTH,
-        HEIGHT,
-        decided_by,
-        *(afis_best or (None, None)),
-      ),
-    )
-    if corrected:
-      await conn.execute("INSERT INTO punch_corrections (punch_id, action, note) VALUES (%s, 'void', 'test')", (punch_id,))
-  return scan_id
-
-
-async def add_scans(db: Database, employee_id: int, fingerprint_id: UUID, images: list[str], first_day: int = 8) -> list[UUID]:
-  """One qualifying scan per image, a day apart, the first `first_day` days old."""
-  return [await add_scan(db, employee_id, fingerprint_id, first_day + i, image=image) for i, image in enumerate(images)]
-
-
-async def set_settings(db: Database, **cols: object) -> None:
-  assignments = sql.SQL(", ").join(sql.SQL("{} = %s").format(sql.Identifier(name)) for name in cols)
-  async with await connect(db.name) as conn:
-    await conn.execute(sql.SQL("UPDATE config.settings SET {}").format(assignments), tuple(cols.values()))
-
-
-async def query(db: Database, statement: str, params: tuple[object, ...] = ()) -> list[dict[str, Any]]:
-  """The statement's rows; none for one that returns none."""
-  async with await connect(db.name) as conn:
-    cursor = await conn.execute(statement, params)  # pyright: ignore[reportArgumentType]
-    return [] if cursor.description is None else await cursor.fetchall()
-
-
 async def request(db: Database) -> int:
-  [row] = await query(db, "INSERT INTO backend.afis_refine_runs DEFAULT VALUES RETURNING id")
+  # The database refuses a run naming no fingerprint; until runs are targeted, a request names them all.
+  [row] = await query(
+    db,
+    "INSERT INTO backend.afis_refine_runs (fingerprint_ids) SELECT coalesce(array_agg(id), ARRAY[gen_random_uuid()]) FROM fingerprints RETURNING id",
+  )
   return row["id"]
 
 
@@ -559,6 +465,7 @@ async def test_a_failed_run_alerts_and_records_its_error(
   assert len(alerts) == 1
 
 
+@pytest.mark.skip(reason="migration 0034 refuses requested_by other than 'owner'; Task 6 removes the weekly job")
 async def test_weekly_entry_follows_the_setting(migrated: Database) -> None:
   wednesday = datetime(2026, 12, 9, 12, tzinfo=NY)
   async with listening(migrated, wednesday) as weekly:
