@@ -1680,12 +1680,12 @@ wheels = [
 
 [[package]]
 name = "timeclock-afis"
-version = "0.2.0"
+version = "0.3.0"
 source = { registry = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" }
-sdist = { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/b9e/1e6c85c5a342a/timeclock_afis-0.2.0.tar.gz", hash = "sha256:b9e1e6c85c5a342aae6d55028743ea9403c43ba7aa48b999127bc580cb3fd8fa" }
+sdist = { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/bf4/813b52b9c68d4/timeclock_afis-0.3.0.tar.gz", hash = "sha256:bf4813b52b9c68d48d0c61646cd51df418210514c9164bca5eff4a1dec95e9e0" }
 wheels = [
-    { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/305/d68bea74c5147/timeclock_afis-0.2.0-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:305d68bea74c5147fb2b35c9fec9508e954f9028deca267d39be8434dfb2cf72" },
-    { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/1de/45973ab9f1f74/timeclock_afis-0.2.0-cp314-cp314-win_amd64.whl", hash = "sha256:1de45973ab9f1f74d2c23897392ade2f4af2aeee229bd4b2bec3c75acda85144" },
+    { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/332/f49bebe437268/timeclock_afis-0.3.0-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:332f49bebe437268e65588ba2d420c2b2a6cfbeb927fbfe8d8ef34c6d43baebc" },
+    { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/f39/2b4d8ea1c425b/timeclock_afis-0.3.0-cp314-cp314-win_amd64.whl", hash = "sha256:f392b4d8ea1c425b54eab3f6b4be1e84f1c5a472ea6790db14e0ea485a35f826" },
 ]
 
 [[package]]
@@ -1734,8 +1734,8 @@ requires-dist = [
     { name = "nicegui", specifier = ">=3.18,<4" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2.10" },
     { name = "psycopg-pool", specifier = ">=3.3.3" },
-    { name = "timeclock-afis", specifier = ">=0.2.0", index = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" },
-    { name = "timeclock-schema", specifier = ">=0.23.0", index = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" },
+    { name = "timeclock-afis", specifier = ">=0.3.0", index = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" },
+    { name = "timeclock-schema", specifier = ">=0.24.0", index = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" },
     { name = "tzdata", specifier = ">=2026.5" },
     { name = "xlsxwriter", specifier = ">=3.3.1" },
 ]
@@ -1759,14 +1759,14 @@ dev = [
 
 [[package]]
 name = "timeclock-schema"
-version = "0.23.0"
+version = "0.24.0"
 source = { registry = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+simple" }
 dependencies = [
     { name = "pydantic" },
 ]
-sdist = { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/c86/b9b789d3f0e43/timeclock_schema-0.23.0.tar.gz", hash = "sha256:c86b9b789d3f0e4376268a6fd540ede6d434f83665cb1a6fe1a9c218de0195fb" }
+sdist = { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/0ec/c82239f9c0455/timeclock_schema-0.24.0.tar.gz", hash = "sha256:0ecc82239f9c0455f5f2a62136194c3b954df6c49745e1d3701d1c1c6759cdf0" }
 wheels = [
-    { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/870/c0484d1511844/timeclock_schema-0.23.0-py3-none-any.whl", hash = "sha256:870c0484d1511844554d32e482e44970d02ae1dcdf5988f1d53811120b99d3f9" },
+    { url = "https://pypi.sweetfiretobacco.com/jacob.ogden/internal/+f/3bc/e35231f650537/timeclock_schema-0.24.0-py3-none-any.whl", hash = "sha256:3bce35231f6505370f9d8c6f555dd7fd2d7d892cc73f47fd6f09486c9a37f857" },
 ]
 
 [[package]]
