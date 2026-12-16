@@ -573,6 +573,17 @@ async def test_a_candidate_resembling_another_persons_print_is_skipped(migrated:
   assert await versions(migrated, f) == []
 
 
+async def test_resemblance_is_counted_when_too_few_candidates_pass(migrated: Database) -> None:
+  e, other = await add_employee(migrated), await add_employee(migrated)
+  f, g = await add_fingerprint(migrated, e), await add_fingerprint(migrated, other)
+  await add_scans(migrated, e, f, ["ridges-0a", "ridges-2a", "ridges-2a"])  # fewer than afis_refine_scans; only the 0a resembles
+  await add_version(migrated, g, ["ridges-0b"] * 5)
+  await relax(migrated, afis_resemblance_bar=20)
+  row = await run(migrated, f)
+  assert row["results"]["skipped"]["resembles"] == 1
+  assert row["results"]["too_few"] == 1
+
+
 async def test_a_candidate_resembling_another_persons_scan_is_skipped(migrated: Database) -> None:
   f, other, g = await two_people(migrated, ["ridges-2a"] * 5)
   await add_scan(migrated, other, g, 5, image="ridges-0b")
