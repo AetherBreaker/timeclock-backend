@@ -14,7 +14,7 @@ from aeth_ext.monitoring import run_heartbeat_async
 # First party imports
 from timeclock_backend.bootstrap import bootstrap
 from timeclock_backend.databases import DATABASES
-from timeclock_backend.jobs.afis_refine import AfisRefineJob, AfisRefineWeeklyJob, listen_for_afis_refine
+from timeclock_backend.jobs.afis_refine import AfisRefineJob, listen_for_afis_refine
 from timeclock_backend.jobs.auto_clock_out import AutoClockOutJob, listen_for_settings
 from timeclock_backend.jobs.overtime_emails import OvertimeEmailsJob, listen_for_changes
 from timeclock_backend.jobs.payroll_report import PayrollReportJob
@@ -85,11 +85,7 @@ async def main() -> None:
     *(create_task(listen_for_changes(e.job), name="overtime-emails") for e in DYNAMIC if isinstance(e.job, OvertimeEmailsJob)),
     create_task(listen_for_report_schedules(runner, reports, production), name="report-schedules"),
     *(create_task(listen_for_report_sends(db), name=f"report-sends:{db.name}") for db in DATABASES),
-    *(
-      create_task(listen_for_afis_refine(refiners[e.job.db.name], e.job), name=f"afis-refine:{e.job.db.name}")
-      for e in DYNAMIC
-      if isinstance(e.job, AfisRefineWeeklyJob)
-    ),
+    *(create_task(listen_for_afis_refine(job), name=f"afis-refine:{db_name}") for db_name, job in refiners.items()),
   ]
   for task in (heartbeat, *listeners):
     task.add_done_callback(_surface_task_failure)
