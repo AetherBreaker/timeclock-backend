@@ -22,4 +22,4 @@ def test_registry_holds_the_overtime_entry() -> None:
 def test_registry_holds_the_afis_refine_entries() -> None:
   names = {e.name for e in DYNAMIC}
   for db in DATABASES:
-    assert {f"afis_refine:{db.name}", f"afis_refine_weekly:{db.name}"} <= names
+    assert f"afis_refine:{db.name}" in names

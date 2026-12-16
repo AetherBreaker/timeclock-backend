@@ -1,4 +1,4 @@
-"""SourceAFIS print refinement, database-free core: week pooling, agreement, the greedy pick and the screening check."""
+"""SourceAFIS print refinement, database-free core: week pooling, agreement, the greedy pick, scoring against others and screening."""
 
 # Standard library imports
 import logging
@@ -9,12 +9,16 @@ from typing import TYPE_CHECKING, Final
 
 # Third party imports
 from timeclock_afis import Matcher, Template
+from timeclock_schema.print_rules import disagreeing
 
 if TYPE_CHECKING:
   # Standard library imports
   from collections.abc import Iterable, Mapping, Sequence
   from uuid import UUID
   from zoneinfo import ZoneInfo
+
+  # Third party imports
+  from timeclock_schema.print_rules import Bars
 
 LOGGER: Final = logging.getLogger(__name__)
 SCAN_DPI: Final = 512.0
@@ -67,6 +71,41 @@ def pick(agreement: Sequence[Sequence[float]], count: int) -> list[int] | None:
     rest = (i for i in range(size) if i not in chosen)
     chosen.append(max(rest, key=lambda i: (sum(agreement[i][c] for c in chosen), -i)))
   return chosen
+
+
+def both_ways(probes: Sequence[Template], others: Sequence[Template]) -> list[list[float]]:
+  """`[i][k]`: the higher of probe i against other k and other k against probe i (matching is not exactly symmetric).
+
+  The probes' Matchers are held for the call; each other's is built once and dropped, since a Matcher's size grows with the
+  square of its minutiae and holding every other's would cost gigabytes.
+  """
+  matchers = [Matcher(t) for t in probes]
+  scores = [[0.0] * len(others) for _ in probes]
+  for k, other in enumerate(others):
+    matcher = Matcher(other)
+    for i, probe in enumerate(probes):
+      scores[i][k] = max(matchers[i].match(other), matcher.match(probe))
+    del matcher
+  return scores
+
+
+def choose(agreement: Sequence[Sequence[float]], count: int, bars: Bars) -> tuple[list[int] | None, int]:
+  """`pick`, then the agreement rule on the pick: the chosen rows in pick order (None when too few), and how many were dropped.
+
+  While a chosen row disagrees, the disagreeing one agreeing least leaves the pool and the pick runs again. Least is judged by
+  its scores against the others chosen, best first, compared in turn; a tie goes to the earlier row (the replay's rule).
+  """
+  alive = list(range(len(agreement)))
+  dropped = 0
+  while (picked := pick([[agreement[i][j] for j in alive] for i in alive], count)) is not None:
+    chosen = [alive[p] for p in picked]
+    bad = disagreeing([[agreement[i][j] for j in chosen] for i in chosen], bars)
+    if not bad:
+      return chosen, dropped
+    worst = min((chosen[p] for p in bad), key=lambda i: (sorted((agreement[i][j] for j in chosen if j != i), reverse=True), i))
+    alive.remove(worst)
+    dropped += 1
+  return None, dropped
 
 
 def screen(

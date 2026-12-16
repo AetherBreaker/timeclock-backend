@@ -1,7 +1,9 @@
-"""SourceAFIS refinement (spec 2026-12-07 §4.6): runs the rows of `backend.afis_refine_runs`, inserted by hand or weekly.
+"""SourceAFIS refinement (specs 2026-12-07 §4.6, 2026-12-16 §4.3): runs the rows of `backend.afis_refine_runs`, inserted by hand.
 
-A run rebuilds each unheld finger's SourceAFIS version from that finger's own confirmed punch scans, screens it against
-everyone else's scans, and writes it as the active version, keeping one previous version for `backend.afis_undo`.
+A run rebuilds the SourceAFIS version of each finger it names (`fingerprint_ids`) from that finger's own confirmed punch scans,
+picking only scans that pass the SourceAFIS registration rules (own checks, no resemblance to another person's finger, mutual
+agreement). It screens the result against everyone else's scans and writes it as the active version, keeping one previous
+version for `backend.afis_undo`. The scans come from `afis_scan_templates`, which a run first brings up to date.
 """
 
 # Standard library imports
@@ -19,18 +21,16 @@ from uuid import UUID, uuid4
 # Third party imports
 import psycopg
 from aeth_ext.errors.err_handling import alert
-from psycopg import sql
 from psycopg.types.json import Jsonb
-from pydantic import ValidationError
 from timeclock_afis import Template
 from timeclock_schema.models import Settings
-from timeclock_schema.wire import NOTIFY_CHANNEL, Notification
+from timeclock_schema.print_rules import SCAN_DAYS, Bars, OtherPrint, counting_pairs, failing, off_centre, press_failure
 
 # First party imports
-from timeclock_backend.afis_refine import SCAN_DPI, Candidate, agreement, pick, screen, week_pool
+from timeclock_backend.afis_refine import SCAN_DPI, Candidate, agreement, both_ways, choose, screen, week_pool
 from timeclock_backend.databases import Database, connect
-from timeclock_backend.jobs.afis_scan_templates import _CONFIRMED  # pyright: ignore[reportPrivateUsage]  # the one copy of the rule
-from timeclock_backend.scheduling import Cron, Entry, JobBase
+from timeclock_backend.jobs.afis_scan_templates import keep_scan_templates
+from timeclock_backend.scheduling import JobBase
 from timeclock_backend.settings import SETTINGS
 
 if TYPE_CHECKING:
@@ -39,9 +39,9 @@ if TYPE_CHECKING:
 
   # Third party imports
   from psycopg.rows import DictRow
+  from timeclock_schema.enums import Finger
 
 LOGGER: Final = logging.getLogger(__name__)
-WEEKLY_CRON: Final = "0 3 * * 1"  # Monday 03:00 in the backend's zone
 INTERRUPTED: Final = "interrupted by a restart"
 _MAX_BACKOFF: Final = 60.0
 # Scans extracted per thread-pool round: bounds the pixels held at once.
@@ -53,17 +53,23 @@ _CLAIM: Final = """
   WHERE id = (SELECT id FROM backend.afis_refine_runs WHERE status = 'pending' ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1)
   RETURNING id
 """
-# The confirmed scans (`_CONFIRMED`) with an image, each counted for the print its deciding matcher picked.
-_SCANS: Final = f"""
-  SELECT s.id, s.at, s.image, s.image_width AS width, s.image_height AS height, d.fingerprint_id, p.employee_id,
-         s.at <= now() - make_interval(days => %s) AS candidate
-  {_CONFIRMED} AND s.image IS NOT NULL
+# Every scan with a template, flagged for the wait (a candidate) and the resemblance window (its person's finger is checked against).
+_TEMPLATES: Final = """
+  SELECT id, fingerprint_id, employee_id, at, template,
+         at <= now() - make_interval(days => %(wait)s) AS past_wait,
+         %(window)s > 0 AND at >= now() - make_interval(days => %(window)s) AS in_window
+  FROM afis_scan_templates WHERE template IS NOT NULL
+"""
+# Every active employee's finger with an active SourceAFIS version: who a candidate may resemble.
+_VERSIONS: Final = """
+  SELECT p.id, p.fingerprint_id, f.employee_id, f.finger, p.templates FROM afis_prints p
+  JOIN fingerprints f ON f.id = p.fingerprint_id JOIN employees e ON e.id = f.employee_id WHERE p.active AND e.active
 """
 # The active scan-built versions' images: candidates again, so a good version isn't lost as its scans age out.
 _KEPT: Final = """
   SELECT p.fingerprint_id, i.scan_id AS id, i.image, i.width, i.height, s.at FROM afis_print_images i
   JOIN afis_prints p ON p.id = i.afis_print_id JOIN fingerprint_scans s ON s.id = i.scan_id
-  WHERE p.active AND p.source = 'scans'
+  WHERE p.active AND p.source = 'scans' AND p.fingerprint_id = ANY(%s)
 """
 # The image is the scan's own, or, once pruned, the copy the replaced version holds.
 _COPY_IMAGE: Final = """
@@ -140,69 +146,131 @@ async def write_version(
   return outcome
 
 
-async def refine(db: Database, run_id: int) -> dict[str, object]:  # noqa: C901, PLR0912, PLR0915  # one pass: load, then per finger
-  """One whole run over `db`'s fingers; returns its results for `afis_refine_runs.results`.
+def _read(data: bytes, label: str) -> Template | None:
+  """Template bytes as a template, or None for ones SourceAFIS can't read; as `_extract`, one bad row mustn't fail a run."""
+  try:
+    return Template.from_bytes(data)
+  except KeyboardInterrupt, SystemExit:
+    raise
+  except BaseException:  # logs the label, never the bytes
+    LOGGER.exception("%s's template can't be read", label)
+    return None
 
-  CPU work (extraction, agreement, screening) runs in threads, so the relay's event loop never blocks.
+
+async def refine(db: Database, run_id: int) -> dict[str, object]:  # noqa: C901, PLR0912, PLR0915  # one pass: load, then per finger
+  """One run over the fingers its row names, in the array's order; returns its results for `afis_refine_runs.results`.
+
+  CPU work (extraction, scoring, agreement, screening) runs in threads, so the relay's event loop never blocks.
   """
   started = time.monotonic()
+  await keep_scan_templates(db)
   async with await connect(db.name, autocommit=True) as conn:
     settings_row = await (await conn.execute("SELECT * FROM config.settings")).fetchone()
     assert settings_row is not None  # config.settings always holds its one row
     settings = Settings.model_validate(settings_row)
-    fingerprints = await (await conn.execute("SELECT id, employee_id, finger FROM fingerprints")).fetchall()
+    bars = Bars.sourceafis(settings)
+    run_row = await (await conn.execute("SELECT fingerprint_ids FROM backend.afis_refine_runs WHERE id = %s", (run_id,))).fetchone()
+    assert run_row is not None  # the caller claimed it
+    named: list[UUID] = run_row["fingerprint_ids"]
+    fingers = {
+      r["id"]: r["employee_id"]
+      for r in await (await conn.execute("SELECT id, employee_id FROM fingerprints WHERE id = ANY(%s)", (named,))).fetchall()
+    }
     held = {r["fingerprint_id"] for r in await (await conn.execute("SELECT fingerprint_id FROM afis_holds")).fetchall()}
+
+    # Another person's finger: an active employee's with an active version, its window scans' templates beside it.
+    covered: dict[UUID, tuple[UUID, int, Finger, list[Template]]] = {}
+    for row in await (await conn.execute(_VERSIONS)).fetchall():
+      read = [_read(data, f"version {row['id']}") for data in row["templates"]]
+      covered[row["fingerprint_id"]] = (row["id"], row["employee_id"], row["finger"], [t for t in read if t is not None])
     screening: list[tuple[UUID, int, Template]] = []
-    qualifying: defaultdict[UUID, list[Candidate]] = defaultdict(list)
+    own_rows: defaultdict[UUID, list[Candidate]] = defaultdict(list)
+    window: defaultdict[UUID, list[Template]] = defaultdict(list)
+    for row in await (
+      await conn.execute(
+        _TEMPLATES, {"wait": settings.afis_refine_wait_days, "window": min(settings.afis_resemblance_days, SCAN_DAYS)}
+      )
+    ).fetchall():
+      if (template := _read(row["template"], f"scan {row['id']}")) is None:
+        continue
+      screening.append((row["id"], row["employee_id"], template))
+      if row["fingerprint_id"] in fingers and row["past_wait"]:
+        own_rows[row["fingerprint_id"]].append(Candidate(row["id"], row["at"], template))
+      if row["in_window"]:
+        window[row["fingerprint_id"]].append(template)
     kept: defaultdict[UUID, list[Candidate]] = defaultdict(list)
     kept_ids: defaultdict[UUID, set[UUID]] = defaultdict(set)
-    # Server-side cursors stream the scans and the kept images, keeping only templates, so pixels never pile up in memory.
+    # A server-side cursor streams the kept images, keeping only templates, so pixels never pile up in memory.
     with ThreadPoolExecutor() as pool:
-      async with conn.transaction():
-        async with conn.cursor(name="afis_refine_scans") as cursor:
-          await cursor.execute(_SCANS, (settings.afis_refine_wait_days,))
-          while rows := await cursor.fetchmany(_BATCH):
-            for row, template in zip(rows, await asyncio.to_thread(list, pool.map(_extract, rows)), strict=True):
-              if template is not None:
-                screening.append((row["id"], row["employee_id"], template))
-                if row["candidate"]:
-                  qualifying[row["fingerprint_id"]].append(Candidate(row["id"], row["at"], template))
-        async with conn.cursor(name="afis_refine_kept") as cursor:
-          await cursor.execute(_KEPT)
-          while rows := await cursor.fetchmany(_BATCH):
-            for row, template in zip(rows, await asyncio.to_thread(list, pool.map(_extract, rows)), strict=True):
-              kept_ids[row["fingerprint_id"]].add(row["id"])
-              if template is not None:
-                kept[row["fingerprint_id"]].append(Candidate(row["id"], row["at"], template))
+      async with conn.transaction(), conn.cursor(name="afis_refine_kept") as cursor:
+        await cursor.execute(_KEPT, (named,))
+        while rows := await cursor.fetchmany(_BATCH):
+          for row, template in zip(rows, await asyncio.to_thread(list, pool.map(_extract, rows)), strict=True):
+            kept_ids[row["fingerprint_id"]].add(row["id"])
+            if template is not None:
+              kept[row["fingerprint_id"]].append(Candidate(row["id"], row["at"], template))
 
-    # Every finger's candidate version first, so screening is one pass over the scans for all of them.
+    # Every named finger's candidate version first, so screening is one pass over the scans for all of them.
     tally = dict.fromkeys(("unchanged", "too_few", "held", "failed", "gone", "pruned"), 0)
+    skipped: dict[str, int] = dict.fromkeys(("off_centre", "too_few_detail_points", "too_many_detail_points", "resembles"), 0)
+    dropped = 0
+    judged: dict[UUID, tuple[OtherPrint, frozenset[int]]] = {}  # each other finger's print, judged once on first need
     versions: dict[UUID, tuple[int, list[Template]]] = {}
     chosen_ids: dict[UUID, list[UUID]] = {}
-    for fingerprint in fingerprints:
-      fingerprint_id = fingerprint["id"]
+    for fingerprint_id in named:
       if fingerprint_id in held:
         tally["held"] += 1
         continue
-      pooled = {c.scan_id: c for c in (*week_pool(qualifying[fingerprint_id], SETTINGS.tz), *kept[fingerprint_id])}
-      candidates = sorted(pooled.values(), key=lambda c: c.at)
-      if len(candidates) < settings.afis_refine_scans:
-        tally["too_few"] += 1
+      if (employee_id := fingers.get(fingerprint_id)) is None:
+        tally["gone"] += 1
         continue
+      pooled = {c.scan_id: c for c in (*week_pool(own_rows[fingerprint_id], SETTINGS.tz), *kept[fingerprint_id])}
+      candidates: list[Candidate] = []
+      for candidate in sorted(pooled.values(), key=lambda c: c.at):
+        t = candidate.template
+        if (failure := press_failure(len(t.minutiae), off_centre(t.minutiae, t.width, t.height), bars)) is None:
+          candidates.append(candidate)
+        else:
+          skipped[failure.value.replace(" ", "_")] += 1
       try:
-        chosen = pick(await asyncio.to_thread(agreement, [c.template for c in candidates]), settings.afis_refine_scans)
+        # Another person's finger: another employee's covered finger. A candidate with a counting pair to any is skipped.
+        rivals = {f: found for f, found in covered.items() if found[1] != employee_id}
+        flat = [t for f, found in rivals.items() for t in (*found[3], *window[f])]
+        if len(candidates) >= settings.afis_refine_scans and flat:
+          scores = await asyncio.to_thread(both_ways, [c.template for c in candidates], flat)
+          resembling: set[int] = set()
+          start = 0
+          for f, (version_id, owner, finger, templates) in rivals.items():
+            versions_end, end = start + len(templates), start + len(templates) + len(window[f])
+            if any(x >= bars.resemblance_bar for row in scores for x in row[start:end]):
+              if f not in judged:
+                matrix = await asyncio.to_thread(agreement, templates)
+                measures = tuple((len(t.minutiae), off_centre(t.minutiae, t.width, t.height)) for t in templates)
+                other = OtherPrint(version_id, owner, finger, measures, tuple(tuple(r) for r in matrix))
+                judged[f] = other, failing(other, bars)
+              other, bad = judged[f]
+              prints = {i: row[start:versions_end] for i, row in enumerate(scores)}
+              scans = {i: max(row[versions_end:end]) for i, row in enumerate(scores) if end > versions_end}
+              resembling.update(counting_pairs(other, bad, prints, scans, bars.resemblance_bar)[1])
+            start = end
+          skipped["resembles"] += len(resembling)
+          candidates = [c for i, c in enumerate(candidates) if i not in resembling]
+        chosen, drops = choose(await asyncio.to_thread(agreement, [c.template for c in candidates]), settings.afis_refine_scans, bars)
       except KeyboardInterrupt, SystemExit, asyncio.CancelledError:
         raise
       except BaseException:  # as in _extract: a panic on one finger's templates skips that finger
         LOGGER.exception("choosing fingerprint %s's version failed", fingerprint_id)
         tally["failed"] += 1
         continue
-      assert chosen is not None  # there are enough candidates
+      dropped += drops
+      if chosen is None:
+        tally["too_few"] += 1
+        continue
       ids = [candidates[i].scan_id for i in chosen]
       if set(ids) == kept_ids[fingerprint_id]:
         tally["unchanged"] += 1
         continue
-      versions[fingerprint_id] = (fingerprint["employee_id"], [candidates[i].template for i in chosen])
+      versions[fingerprint_id] = (employee_id, [candidates[i].template for i in chosen])
       chosen_ids[fingerprint_id] = ids
 
     hits, failed = await asyncio.to_thread(screen, versions, screening, settings.afis_refine_screen_bar)
@@ -230,9 +298,12 @@ async def refine(db: Database, run_id: int) -> dict[str, object]:  # noqa: C901,
       else:
         tally[outcome] += 1
   results: dict[str, object] = {
+    "fingerprints": [str(f) for f in named],
     "scans": len(screening),
     "built": built,
     **tally,
+    "skipped": skipped,
+    "dropped": dropped,
     "rejected": rejected,
     "seconds": round(time.monotonic() - started, 1),
   }
@@ -278,36 +349,18 @@ class AfisRefineJob(JobBase):
           )
 
 
-class AfisRefineWeeklyJob(JobBase):
-  """One database's weekly request; the listener schedules its entry while `afis_refine_weekly` is on."""
-
-  def __init__(self, db: Database) -> None:
-    """The job for `db`."""
-    self.db = db
-
-  @override
-  async def main(self, scheduled_for: datetime) -> None:
-    """Request a run, as the owner does by hand; its ping starts it."""
-    async with await connect(self.db.name, autocommit=True) as conn:
-      await conn.execute("INSERT INTO backend.afis_refine_runs (requested_by) VALUES ('weekly')")
-
-
-async def listen_for_afis_refine(job: AfisRefineJob, weekly: AfisRefineWeeklyJob) -> None:  # noqa: C901  # report_sends' loop plus the weekly entry
-  """Run requests as they're pinged, and keep the weekly entry in step with `afis_refine_weekly`; runs until cancelled.
+async def listen_for_afis_refine(job: AfisRefineJob) -> None:
+  """Run requests as they're pinged; runs until cancelled.
 
   Every (re)connect first fails the runs left `running` (the listener is its database's one runner, so they were stranded),
-  then does both, since notifications sent while disconnected were missed.
+  then runs what is pending, since notifications sent while disconnected were missed.
   """
   db = job.db
-  runner = weekly.runner
-  assert runner is not None  # registered from schedule.DYNAMIC before the listeners start
-  weekly_on: bool | None = None
   backoff = 1.0
   while True:
     try:
       async with await connect(db.name, autocommit=True) as conn:
         await conn.execute("LISTEN afis_refine_runs")
-        await conn.execute(sql.SQL("LISTEN {}").format(sql.Identifier(NOTIFY_CHANNEL)))
         async with _RUN_LOCKS[db.name]:
           cursor = await conn.execute(
             "UPDATE backend.afis_refine_runs SET status = 'failed', error = %s, finished_at = now() WHERE status = 'running' RETURNING id",
@@ -319,34 +372,12 @@ async def listen_for_afis_refine(job: AfisRefineJob, weekly: AfisRefineWeeklyJob
             f"SourceAFIS refine run(s) interrupted in {db.name}", f"Runs {stranded} were marked failed: {INTERRUPTED}.", wait=False
           )
         backoff = 1.0
-        settings_changed = requested = True
-        # notifies() holds the connection's lock from its first notification until closed: the settings read takes a connection
-        # of its own, and aclosing releases the lock before the connection's exit, whose rollback (on an error or a cancel)
-        # would otherwise wait on it forever.
+        # notifies() holds the connection's lock from its first notification until closed: aclosing releases it before the
+        # connection's exit, whose rollback (on an error or a cancel) would otherwise wait on it forever.
         async with aclosing(conn.notifies()) as notifies:
           while True:
-            if settings_changed:
-              async with await connect(db.name, autocommit=True) as reader:
-                row = await (await reader.execute("SELECT afis_refine_weekly FROM config.settings")).fetchone()
-              assert row is not None  # config.settings always holds its one row
-              if row["afis_refine_weekly"] != weekly_on:
-                weekly_on = row["afis_refine_weekly"]
-                if weekly_on:
-                  runner.replace(weekly.name, Entry(weekly.name, Cron(WEEKLY_CRON), weekly))
-                else:
-                  runner.remove(weekly.name)
-                LOGGER.info("weekly SourceAFIS refine in %s %s", db.name, "on" if weekly_on else "off")
-            if requested:
-              await job.main(datetime.now(UTC))
-            n = await anext(notifies)
-            requested = n.channel == "afis_refine_runs"
-            settings_changed = False
-            if not requested:
-              try:
-                settings_changed = Notification.model_validate_json(n.payload).table == "config.settings"
-              except ValidationError:
-                # NOTIFY needs no privilege, so any login can send a malformed payload; it mustn't restart the listener.
-                LOGGER.warning("ignored a malformed %s notification in %s: %.200r", NOTIFY_CHANNEL, db.name, n.payload)
+            await job.main(datetime.now(UTC))
+            await anext(notifies)
     except psycopg.Error, OSError:
       LOGGER.warning("SourceAFIS refine listener for %s lost its connection; retrying in %.0f s", db.name, backoff, exc_info=True)
       await asyncio.sleep(backoff)

@@ -10,10 +10,11 @@ from zoneinfo import ZoneInfo
 
 # Third party imports
 from timeclock_afis import Matcher, Template
+from timeclock_schema.print_rules import Bars
 
 # First party imports
 from timeclock_backend import afis_refine
-from timeclock_backend.afis_refine import SCAN_DPI, Candidate, agreement, pick, screen, week_pool
+from timeclock_backend.afis_refine import SCAN_DPI, Candidate, agreement, both_ways, choose, pick, screen, week_pool
 
 if TYPE_CHECKING:
   # Third party imports
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
 
 FIXTURES = Path(__file__).parent / "fixtures" / "afis"
 BAR = 40
+BARS = Bars(centre_tolerance=80, min_detail_points=15, max_detail_points=80, agreement_bar=10, agreement_needed=1, resemblance_bar=35)
 NEW_YORK = ZoneInfo("America/New_York")
 
 
@@ -145,3 +147,47 @@ def test_screen_fails_only_the_versions_a_failure_touches(monkeypatch: pytest.Mo
   hits, failed = screen(versions, others, 1000)
   assert failed == {match_fails, build_fails}
   assert hits == {}
+
+
+def test_both_ways_takes_the_higher_direction() -> None:
+  probes = [load("ridges-0a"), load("ridges-2a")]
+  others = [load("ridges-0b"), load("ridges-1a"), load("ridges-0a")]
+  matrix = both_ways(probes, others)
+  assert (len(matrix), {len(row) for row in matrix}) == (2, {3})
+  for i, probe in enumerate(probes):
+    for k, other in enumerate(others):
+      assert matrix[i][k] == max(Matcher(probe).match(other), Matcher(other).match(probe))
+  assert matrix[0][2] > 0  # a template scores on itself
+
+
+def matrix_of(pairs: dict[tuple[int, int], float], size: int) -> list[list[float]]:
+  matrix = [[0.0] * size for _ in range(size)]
+  for (i, j), score in pairs.items():
+    matrix[i][j] = matrix[j][i] = score
+  return matrix
+
+
+def test_choose_keeps_an_agreeing_pick() -> None:
+  matrix = matrix_of({(i, j): 20.0 for i in range(5) for j in range(i + 1, 5)}, 6)
+  assert choose(matrix, 5, BARS) == ([0, 1, 2, 3, 4], 0)
+
+
+def test_choose_drops_the_least_agreeing() -> None:
+  # Row 4 is picked on its sum (9 against each of 0..3) but agrees with none of them at the bar; row 5, agreeing with row 0, replaces it.
+  strong = {(i, j): 20.0 for i in range(4) for j in range(i + 1, 4)}
+  strong[0, 5] = 20.0
+  weak = {(i, 4): 9.0 for i in range(4)}
+  assert choose(matrix_of({**strong, **weak}, 6), 5, BARS) == ([0, 1, 2, 3, 5], 1)
+
+
+def test_choose_tie_goes_to_the_earlier_row() -> None:
+  # Rows 0 and 1 disagree identically, so the earlier goes first, and the pool left holds fewer than the count.
+  strong = {(i, j): 20.0 for i in range(2, 5) for j in range(i + 1, 5)}
+  chosen, dropped = choose(matrix_of({**strong, (0, 1): 9.0}, 5), 5, BARS)
+  assert (chosen, dropped) == (None, 1)
+
+
+def test_choose_too_few_after_drops() -> None:
+  chosen, dropped = choose(matrix_of({(i, j): 20.0 for i in range(4) for j in range(i + 1, 4)}, 5), 5, BARS)
+  assert chosen is None
+  assert dropped == 1
