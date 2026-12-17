@@ -14,7 +14,7 @@
     "psycopg[binary]>=3.2.10",
     "psycopg-pool>=3.3.3",
     "timeclock-afis>=0.3.0",
-    "timeclock-schema>=0.24.0",
+    "timeclock-schema>=0.25.0",
     "tzdata>=2026.5",
     "xlsxwriter>=3.3.1",
   ]
